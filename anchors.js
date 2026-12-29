@@ -20,31 +20,101 @@ function stamp(item) {
     return fingerprint(JSON.stringify([item.send_date, item.is_user, item.extra?.gen_id]));
 }
 
-function mark(item) {
-    const text = String(item.mes ?? '');
+function mark(text) {
     return fingerprint(text.slice(0, 96) + '/' + text.length + '/' + text.slice(-48));
+}
+
+// 唯一的生成标识能跟随正文编辑。没有标识、或一次生成共用标识时，再核对整篇内容。
+// 同一版本连续滚动只算一次。缓存跟随消息对象释放，不把原文写入进度文件。
+const versions = new WeakMap();
+function reply(item) {
+    const text = String(item.mes ?? '');
+    const index = item.swipe_id ?? 0;
+    const list = item.swipes;
+    const time = stamp(item);
+    const cached = versions.get(item);
+    if (cached && cached.text === text && cached.time === time && cached.index === index
+        && cached.list === list && cached.size === list?.length && cached.info === item.swipe_info) return cached;
+    const summary = mark(text);
+    let stable = item.extra?.gen_id != null && item.send_date != null;
+    let ambiguous = false;
+    let copies = 1;
+    let rank = 0;
+    for (let i = 0; i < list?.length; i++) {
+        if (i === index) continue;
+        const info = item.swipe_info?.[i];
+        if (info && (info.send_date !== item.send_date || info.extra?.gen_id !== item.extra?.gen_id)) continue;
+        stable = false;
+        const other = String(list[i] ?? '');
+        if (mark(other) === summary) ambiguous = true;
+        if (other !== text) continue;
+        copies++;
+        if (i < index) rank++;
+    }
+    // 完全相同、连生成时间也相同的两份备选，只能用相同文本的相对次序区分。
+    const full = fingerprint(text);
+    const body = copies === 1 ? full : fingerprint(JSON.stringify([full, copies, rank]));
+    const result = {
+        text, list, size: list?.length, info: item.swipe_info, index,
+        time, summary, stable, ambiguous, body, token: stable ? time : body,
+    };
+    versions.set(item, result);
+    return result;
+}
+
+function belongs(spot, current) {
+    if (spot.stamp !== current.time) return false;
+    // 2.0.0 只校验首尾与长度。如果同一消息里有多个候选，不能跨序号猜测旧记录。
+    const sameSlot = (spot.swipe ?? 0) === current.index;
+    if (spot.branch == null) return spot.mark === current.summary && (sameSlot || !current.ambiguous);
+    if (current.stable && spot.branch === current.time) return true;
+    if (spot.mark !== current.summary) return false;
+    if (spot.branch === current.body) return true;
+    // 后来又多了一个相同生成标识的备选，旧记录只在可确认原文时继续使用。
+    return spot.branch === current.time && (sameSlot || !current.ambiguous);
+}
+
+export function versionOf(key, item) {
+    const current = reply(item);
+    const versionKey = token => JSON.stringify([key, 'reply', current.time, token]);
+    return {
+        key: versionKey(current.token),
+        // 同步层还要核对真实记录键的会话归属，回查不会额外请求或改写旧进度。
+        legacy: saved => {
+            if (!belongs(saved, current)) return null;
+            return saved.branch == null ? JSON.stringify([key, saved.id, saved.swipe ?? 0]) : versionKey(saved.branch);
+        },
+    };
 }
 
 /** @param {object} spot 阅读位置 @param {object[]} messages 当前会话 */
 export function identify(spot, messages, item = messages[spot?.id]) {
-    return item ? { ...spot, stamp: stamp(item), mark: mark(item), swipe: item.swipe_id ?? 0 } : null;
+    if (!item || !spot) return null;
+    const current = reply(item);
+    const result = { ...spot, stamp: current.time, mark: current.summary, swipe: current.index };
+    if (item.swipes?.length > 1 || current.stable) result.branch = current.token;
+    else delete result.branch;
+    return result;
 }
 
 /** 跨端、重开和切换分支时，不把原版本的位置套在另一篇回复上。 */
 export function matchSpot(spot, messages) {
     if (!spot) return null;
     const item = messages[spot.id];
-    const version = m => (m.swipe_id ?? 0) === (spot.swipe ?? 0);
-    const same = m => version(m) && stamp(m) === spot.stamp;
-    if (item && same(item) && mark(item) === spot.mark) return spot;
-    // 修改过的同一条消息优先使用原段落。邻近插入或删掉了一条时先找精确匹配。
+    const same = m => stamp(m) === spot.stamp && belongs(spot, reply(m));
+    const resolved = (m, id) => ({ ...spot, id, swipe: m.swipe_id ?? 0 });
+    if (item && same(item)) return resolved(item, spot.id);
+    // 消息新增或删除时先在附近找。即使原末条的旧编号已经越界，也不应直接丢弃。
     for (let n = 1; n <= 96; n++) {
         for (const id of [spot.id - n, spot.id + n]) {
             const neighbor = messages[id];
-            if (neighbor && same(neighbor) && mark(neighbor) === spot.mark) return { ...spot, id };
+            if (neighbor && same(neighbor)) return resolved(neighbor, id);
         }
     }
-    return item && same(item) ? spot : null;
+    // 一条普通回复可以编辑。旧备选的序号被别的版本占用时，不能只凭序号回退。
+    if (!item || stamp(item) !== spot.stamp || (item.swipe_id ?? 0) !== (spot.swipe ?? 0)) return null;
+    if (spot.branch != null || item.swipes?.length > 1) return null;
+    return spot;
 }
 
 export function messageAt(chat, id) {
@@ -92,7 +162,7 @@ function lineAnchor(block, top, rect) {
     return { offset: prefix.toString().length, line };
 }
 
-function lineDelta(node, block, top) {
+export function lineDelta(node, block, top) {
     if (!Number.isInteger(block.offset) || !Number.isFinite(block.line)) return null;
     const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
     let left = block.offset;
@@ -105,6 +175,23 @@ function lineDelta(node, block, top) {
         left -= part.length;
     }
     return null;
+}
+
+// 记段落内容的数字摘要。编辑或表格回填在上面插入段落后，旧序号可能已指向另一个段落。
+const blockHint = node => fingerprint(node.textContent ?? '');
+export function resolveBlock(blocks, block) {
+    if (!blocks || !block) return null;
+    const original = blocks[block.index];
+    if (block.hint == null) return original;
+    const matches = node => node?.tagName === block.tag && blockHint(node) === block.hint;
+    if (matches(original)) return original;
+    for (let n = 1; n <= Math.min(128, Math.max(block.index, blocks.length)); n++) {
+        const before = blocks[block.index - n];
+        const after = blocks[block.index + n];
+        if (matches(before)) return before;
+        if (matches(after)) return after;
+    }
+    return original;
 }
 
 export function capture(chat) {
@@ -120,7 +207,7 @@ export function capture(chat) {
         if (node) {
             const rect = node.getBoundingClientRect();
             const y = rect.top - top;
-            if (y <= 20) spot.block = { index, tag: node.tagName, y, ...lineAnchor(node, top, rect) };
+            if (y <= 20) spot.block = { index, tag: node.tagName, y, hint: blockHint(node), ...lineAnchor(node, top, rect) };
         }
     }
     return spot;
@@ -132,7 +219,7 @@ function destination(chat, spot) {
     if (!spot.end) {
         const message = messageAt(chat, spot.id);
         if (!message?.getClientRects().length) return null;
-        const block = spot.block && message.querySelector('.mes_text')?.children[spot.block.index];
+        const block = spot.block && resolveBlock(message.querySelector('.mes_text')?.children, spot.block);
         const useBlock = block && block.tagName === spot.block.tag && block.getClientRects().length;
         const node = useBlock ? block : message;
         const offset = useBlock ? spot.block.y : spot.y;

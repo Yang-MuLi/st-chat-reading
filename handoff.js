@@ -21,7 +21,8 @@ export function metadataStamp(c) {
 /** 新楼与当前聊天必须严格匹配，不能用普通编辑后的近似段落回退。 */
 export function exactMatch(spot, list) {
     const actual = identify(spot, list);
-    return actual && spot.stamp === actual.stamp && spot.mark === actual.mark && spot.swipe === actual.swipe;
+    return actual && spot.stamp === actual.stamp && spot.mark === actual.mark && spot.swipe === actual.swipe
+        && (spot.branch == null || spot.branch === actual.branch);
 }
 
 // 对有备选、附件、表格或其他扩展数据的消息也做完整核对。原生渲染会补默认的单个备选。

@@ -28,6 +28,8 @@ body.hideAllSwipeButtons #chat .st-cr-new-swipe,
 
 /* 生成放在正文下方，与浏览备选的箭头错开，避免连续点两下就发送请求。 */
 #chat .st-cr-new-swipe {
+    -webkit-user-select: none;
+    user-select: none;
     display: flex;
     align-items: center;
     justify-content: center;

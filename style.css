@@ -203,6 +203,8 @@
 }
 
 #st-chat-reading-nav:not([hidden]) {
+    -webkit-user-select: none;
+    user-select: none;
     display: grid;
     grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 2px;
