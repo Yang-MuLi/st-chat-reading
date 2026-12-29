@@ -1,56 +1,205 @@
+@import url('./guards.css');
+
 #st-chat-reading-settings .st-cr-options {
     display: flex;
     flex-direction: column;
-    gap: 0.45em;
-    padding: 0.6em 0.3em 0.35em;
+    gap: .2em;
+    min-width: 0;
+    padding: .6em .3em .4em;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
 }
 
-#st-chat-reading-settings .checkbox_label,
-#st-chat-reading-settings .st-cr-row {
-    display: flex;
-    align-items: center;
-    gap: 0.5em;
-    min-height: 2em;
+#st-chat-reading-settings :is(label, summary) {
+    min-height: 2.15em;
     margin: 0;
     cursor: pointer;
 }
 
-#st-chat-reading-settings .st-cr-row > span:first-child {
-    flex: none;
+#st-chat-reading-settings .checkbox_label {
+    display: flex;
+    align-items: center;
+    gap: .7em;
 }
 
-#st-chat-reading-settings .st-cr-row :is(input, select) {
-    flex: 1 1 auto;
+#st-chat-reading-settings .checkbox_label input {
+    flex: none;
+    margin: 0 .15em;
+}
+
+#st-chat-reading-settings .checkbox_label:has(:disabled) {
+    opacity: .58;
+    cursor: default;
+}
+
+#st-chat-reading-settings small:not([hidden]) {
+    display: block;
+    margin: -.15em 0 .5em 2.15em;
+    opacity: .82;
+}
+
+#st-chat-reading-settings details {
+    padding: .2em 0;
+    border-top: 1px solid var(--SmartThemeBorderColor);
+}
+
+#st-chat-reading-settings summary {
+    box-sizing: border-box;
+    padding: .45em 0;
+    font-weight: 600;
+}
+
+#st-chat-reading-settings summary::marker {
+    color: var(--SmartThemeQuoteColor);
+}
+
+#st-chat-reading-settings .st-cr-devices {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 3px;
+    padding: 3px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 9px;
+}
+
+#st-chat-reading-settings .st-cr-devices button,
+#st-chat-reading-settings .st-cr-options .menu_button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: .5em;
     min-width: 0;
+    width: auto;
+    min-height: 2.2em;
+    padding: .38em .6em;
+    color: inherit;
+    font: inherit;
+    font-size: .9em;
+    line-height: 1.35;
+    white-space: normal;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+
+#st-chat-reading-settings .st-cr-devices button {
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+}
+
+#st-chat-reading-settings .st-cr-devices button[aria-pressed="true"] {
+    color: var(--SmartThemeBodyColor);
+    background: color-mix(in srgb, currentColor 13%, transparent);
+    box-shadow: inset 0 -2px var(--SmartThemeQuoteColor);
+}
+
+#st-chat-reading-settings .st-cr-options .menu_button {
+    align-self: flex-start;
+    margin: .45em 0;
+}
+
+#st-chat-reading-settings .st-cr-options .menu_button:disabled {
+    opacity: .6;
+    cursor: default;
+}
+
+#st-chat-reading-settings .st-cr-sample {
+    box-sizing: border-box;
+    height: clamp(6em, 13vh, 8em);
+    margin: .65em 0 .35em;
+    border-inline-start: 2px solid var(--SmartThemeQuoteColor);
+    border-radius: 0 8px 8px 0;
+    padding: .65em;
+    background: var(--SmartThemeChatTintColor);
+    overflow: auto;
+    overscroll-behavior: contain;
+}
+
+#st-chat-reading-settings .st-cr-sample > div {
+    font-size: var(--mainFontSize);
+    font-weight: 500;
+    line-height: calc(var(--mainFontSize) + .5rem);
+}
+
+#st-chat-reading-settings .st-cr-sample p {
     margin: 0;
 }
 
-#st-chat-reading-settings .st-cr-value {
-    min-width: 3.2em;
-    text-align: end;
-    font-variant-numeric: tabular-nums;
+#st-chat-reading-settings .st-cr-sample p + p {
+    margin-top: var(--st-cr-space, 10px);
 }
 
-#st-chat-reading-settings small {
-    display: block;
-    margin: -0.2em 0 0.4em 1.85em;
-    opacity: 0.8;
-    line-height: 1.5;
-}
-
-#st-chat-reading-settings hr {
-    width: 100%;
-    margin: 0.2em 0;
-}
-
-#st-chat-reading-settings .st-cr-reset {
-    align-self: flex-start;
-    display: flex;
+#st-chat-reading-settings .st-cr-row {
+    display: grid;
+    grid-template-columns: minmax(4.5em, 30%) minmax(0, 1fr) 4.3em;
     align-items: center;
-    gap: 0.55em;
-    padding: 0.45em 0.75em;
-    width: auto;
-    color: inherit;
+    gap: .45em;
+}
+
+#st-chat-reading-settings .st-cr-row:has(select) {
+    grid-template-columns: auto minmax(0, 1fr);
+}
+
+#st-chat-reading-settings .st-cr-row :is(input, select) {
+    min-width: 0;
+    width: 100%;
+    margin: 0;
+}
+
+:is(#st-chat-reading-nav, #st-chat-reading-settings) input[type="range"] {
+    height: 30px;
+    background: linear-gradient(currentColor, currentColor) center / 100% 4px no-repeat;
+    box-shadow: none;
+    touch-action: pan-y;
+}
+
+:is(#st-chat-reading-nav, #st-chat-reading-settings) .st-cr-value {
+    font-size: .9em;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    text-align: end;
+    opacity: .9;
+}
+
+/* 排版仅作用于正文和设置中的预览。编辑框、推理块和发送者信息沿用酒馆样式。 */
+#chat.st-cr-size > .mes:not(.smallSysMes) > .mes_block > .mes_text:not(:has(.edit_textarea)),
+#st-chat-reading-settings .st-cr-sample.st-cr-size > div {
+    font-size: var(--st-cr-size);
+    line-height: max(1.4em, calc(var(--mainFontSize) + .5rem));
+}
+
+#chat.st-cr-line > .mes:not(.smallSysMes) > .mes_block > .mes_text:not(:has(.edit_textarea)),
+#st-chat-reading-settings .st-cr-sample.st-cr-line > div {
+    line-height: var(--st-cr-line);
+}
+
+#chat.st-cr-letter > .mes:not(.smallSysMes) > .mes_block > .mes_text:not(:has(.edit_textarea)),
+#st-chat-reading-settings .st-cr-sample.st-cr-letter > div {
+    letter-spacing: var(--st-cr-letter);
+}
+
+#chat.st-cr-space > .mes:not(.smallSysMes) > .mes_block > .mes_text:not(:has(.edit_textarea)) > p:not(:last-child) {
+    margin-bottom: var(--st-cr-space);
+}
+
+#chat.st-cr-width > .mes:not(.smallSysMes) > .mes_block > .mes_text:not(:has(.edit_textarea)),
+#st-chat-reading-settings .st-cr-sample.st-cr-width > div {
+    max-width: var(--st-cr-width);
+    margin-inline: auto;
+}
+
+#st-chat-reading-progress {
+    flex: 0 0 2px;
+    width: 100%;
+    pointer-events: none;
+    background: var(--SmartThemeBorderColor);
+}
+
+#st-chat-reading-progress > span {
+    display: block;
+    height: 100%;
+    background: var(--SmartThemeQuoteColor, currentColor);
+    transform-origin: left;
 }
 
 #st-chat-reading-nav:not([hidden]) {
@@ -64,47 +213,51 @@
 }
 
 #extensionsMenu > #st-chat-reading-nav {
-    min-width: min(17em, 85vw);
-    font-size: 0.88em;
+    width: min(18em, 84vw);
+    font-size: .88em;
     border-top: 0;
 }
 
-#sheld > #st-chat-reading-nav {
+#sheld > #st-chat-reading-nav,
+#st-chat-reading-expand:not([hidden]) {
     z-index: 30;
     background-color: var(--SmartThemeBlurTintColor);
     backdrop-filter: blur(var(--SmartThemeBlurStrength));
 }
 
-#st-chat-reading-nav button {
+#st-chat-reading-nav button,
+#st-chat-reading-expand:not([hidden]) {
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 0.32em;
+    gap: .32em;
     min-width: 0;
     min-height: 44px;
-    padding: 0.32em 0;
+    padding: .32em 0;
     color: inherit;
     background: transparent;
     border: 0;
     border-radius: 6px;
     font: inherit;
-    font-size: 0.85em;
+    font-size: .85em;
     line-height: 1.15;
     cursor: pointer;
     touch-action: manipulation;
 }
 
 #st-chat-reading-nav button:disabled {
-    opacity: 0.38;
+    opacity: .38;
     cursor: default;
 }
 
-#st-chat-reading-nav button:enabled:is(:hover, :focus-visible, :active) {
-    background-color: var(--SmartThemeBorderColor);
+#st-chat-reading-nav button:enabled:is(:hover, :focus-visible, :active),
+#st-chat-reading-expand:is(:hover, :focus-visible, :active) {
+    background-color: color-mix(in srgb, currentColor 12%, transparent);
 }
 
-#st-chat-reading-nav button:focus-visible {
+:is(#st-chat-reading-settings, #st-chat-reading-nav) button:focus-visible,
+#st-chat-reading-expand:focus-visible {
     outline: 2px solid currentColor;
     outline-offset: -2px;
 }
@@ -112,8 +265,70 @@
 @media (min-width: 600px) {
     #sheld > #st-chat-reading-nav button {
         flex-direction: row;
-        gap: 0.65em;
+        gap: .65em;
         min-height: 32px;
-        font-size: 0.93em;
+        font-size: .93em;
     }
+}
+
+#sheld > #st-chat-reading-nav.st-cr-sidebar:not([hidden]) {
+    position: fixed;
+    top: 50%;
+    left: var(--st-cr-left);
+    transform: translateY(-50%);
+    grid-template-columns: minmax(0, 1fr);
+    box-sizing: border-box;
+    width: 108px;
+    max-height: 77dvh;
+    padding: 6px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 12px;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+}
+
+#st-chat-reading-nav .st-cr-paragraph:not([hidden]) {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: .15em;
+    margin: .3em 0;
+    padding: .65em .4em 0;
+    border-top: 1px solid var(--SmartThemeBorderColor);
+    font-size: .88em;
+}
+
+#st-chat-reading-nav [data-paragraph] {
+    min-width: 0;
+    width: 100%;
+}
+
+#st-chat-reading-expand:not([hidden]) {
+    flex: none;
+    min-height: 26px;
+    flex-direction: row;
+    gap: .65em;
+    font-size: .8em;
+    border-top: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 0;
+}
+
+#sheld.st-cr-reading > #chat {
+    max-height: none;
+}
+
+/* 保留 Tab 与原生聚焦路径。操作中即使尚未收到事件，控件也能直接展开。 */
+#sheld.st-cr-reading > #form_sheld:not(:focus-within, .isExecutingCommandsFromChatInput, :has(#file_form:not(.displayNone), #mes_stop[style*="flex"], #send_textarea:not(:placeholder-shown))) > #send_form {
+    max-height: 0;
+    overflow: hidden;
+    border-block: 0;
+}
+
+#sheld.st-cr-reading > #st-chat-reading-nav:not(:focus-within) {
+    display: none;
+}
+
+:is(#left-nav-panel, #right-nav-panel).st-cr-away:not(:focus-within) {
+    opacity: 0;
+    pointer-events: none;
 }

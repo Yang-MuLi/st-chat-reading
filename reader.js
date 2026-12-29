@@ -1,183 +1,457 @@
-import { canMove, capture, conversation, latest, messageAt, nearbyTurns, scrollToSpot, startOf, tailId } from './anchors.js';
+import { canMove, capture, conversation, identify, latest, matchSpot, messageAt, nearbyTurns, scrollToSpot, startOf } from './anchors.js';
+import { canCatchUp, canResume, exactMatch, metadataStamp } from './handoff.js';
 
-// 酒馆加载后 200 ms 才检查媒体，接下来一秒内仍可能滚到底部。
-const SETTLE_MS = 1500;
-const MEDIA_MS = 6000;
 const context = () => SillyTavern.getContext();
+const OPEN_MS = 1600;
+const MOVE_MS = 300;
+const HISTORY_BATCH = 64;
+const ENTRY_MS = 650;
+const now = () => performance.now();
+const selected = chat => {
+    const selection = document.getSelection();
+    return selection && !selection.isCollapsed && (chat.contains(selection.anchorNode) || chat.contains(selection.focusNode));
+};
 
-export function createReader(chat, settings, signal, onManual, onUpdate) {
-    let key = conversation(context());
-    let messages = context().chat;
-    let saved, origin;
-    let layout, timer, frame;
-    let mediaUntil = 0;
-    let recovery = null;
+// 用消息序号与 swipe 序号分开存。读取时再校验版本指纹，绝不替读者切换分支。
+const versionKey = (key, id, swipe) => JSON.stringify([key, id, swipe ?? 0]);
+
+// 酒馆的 scrollChatToBottom 会在绘制前的最后一帧给 #chat.scrollTop 写入整个
+// scrollHeight。等 scroll 事件再纠正就已经闪过一帧。只拦这个越过最大滚动值
+// 的赋值，保留原生触控、键盘和 scrollTo。已有其他扩展接管时不覆盖它。
+function guardBottom(chat, signal, hold) {
+    if (Object.hasOwn(chat, 'scrollTop') || !Object.isExtensible(chat)) return;
+    const native = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+    if (!native?.set || !native.get) return;
+    function set(value) {
+        if (this === chat && value > 0 && value >= chat.scrollHeight && hold()) return;
+        native.set.call(this, value);
+    }
+    Object.defineProperty(chat, 'scrollTop', { configurable: true, get: native.get, set });
+    signal.addEventListener('abort', () => {
+        if (Object.getOwnPropertyDescriptor(chat, 'scrollTop')?.set === set) delete chat.scrollTop;
+    }, { once: true });
+}
+
+/** 阅读锚点只由真实移动、主动导航和接手另一台设备的进度改变。 */
+export function createReader(chat, settings, signal, onManual, onUpdate, sync, quiet) {
+    let key = null;
+    let spot = null;
+    let origin = null;
+    let anchorItem = null;
+    let frame, idle, focusTimer, wheel, touch, touching, drag, smooth;
     let gestureUntil = 0;
-    let gestureTop = 0;
-    let dragging = false;
-    let reflow = null;
+    let shortcutUntil = 0;
+    let openUntil = 0;
+    let lastTop = chat.scrollTop;
+    let appliedTop;
+    let revision = 0;
+    let manual = false;
+    let openedCount = 0;
+    let openedAt = -Infinity;
+    let remoteAt = 0;
+    let handoff = null;
+    let entry = null;
+    let baseline = null;
+    let composing = false;
+    let hadFocus = document.hasFocus();
 
+    const listen = (node, event, handler, capture = false) =>
+        node?.addEventListener(event, handler, { signal, capture, passive: true });
+    const active = () => !signal.aborted && key && conversation(context()) === key;
+    const live = () => active() && !quiet.active() && !document.hidden && chat.clientHeight && latest(chat);
     const atEnd = () => chat.scrollHeight - chat.clientHeight - chat.scrollTop <= 1;
-    const sizes = new ResizeObserver(schedule);
-    const listen = (node, type, handler, capture = false) =>
-        node.addEventListener(type, handler, { passive: true, capture, signal });
-
-    function stopLayout() {
-        clearTimeout(timer);
-        if (frame != null) cancelAnimationFrame(frame);
-        frame = null;
-        sizes.disconnect();
-        layout = null;
+    const moving = () => touching || drag || smooth || now() <= gestureUntil;
+    const retained = () => settings.steady || now() < openUntil;
+    let sizes;
+    const observed = new Set();
+    function resized() {
+        // ResizeObserver 在布局之后、绘制之前运行。图片、折叠、键盘和流式更新都走同一条路径。
+        if (!moving()) restore();
+        onUpdate();
     }
 
-    function interrupt() {
-        stopLayout();
-        recovery = null;
-        reflow = null;
-        gestureUntil = mediaUntil = 0;
-        dragging = false;
+    function observeLayout() {
+        // 酒馆的输入栏也会按窗口高度差调一次 scrollTop。让我们的观察器排在它之后。
+        sizes?.disconnect();
+        observed.clear();
+        sizes = new ResizeObserver(resized);
+        sizes.observe(chat);
+        observeMessages();
+    }
+
+    function observeMessages() {
+        for (const node of observed) {
+            if (node.parentElement !== chat) {
+                observed.delete(node);
+                sizes.unobserve(node);
+            }
+        }
+        for (const node of chat.children) {
+            if (!node.classList.contains('mes') || observed.has(node)) continue;
+            sizes.observe(node);
+            observed.add(node);
+        }
+    }
+
+    function setSpot(target) {
+        spot = target;
+        quiet.track?.(target);
+        anchorItem = target && context().chat[target.id];
+    }
+
+    function move(target, animate = false) {
+        const changed = scrollToSpot(chat, target, animate);
+        if (!animate) {
+            lastTop = chat.scrollTop;
+            if (changed) appliedTop = lastTop;
+        }
+        return changed;
+    }
+
+    function restore() {
+        if (!spot || !retained() || moving() || !live()) return;
+        if (anchorItem && context().chat[spot.id] !== anchorItem) {
+            const index = context().chat.indexOf(anchorItem);
+            if (index !== -1) spot = { ...spot, id: index };
+        }
+        move(spot);
+    }
+
+    function schedule() {
+        if (frame != null || signal.aborted || !spot || document.hidden) return;
+        frame = requestAnimationFrame(() => {
+            frame = null;
+            restore();
+        });
+    }
+
+    function releaseTouch() {
+        // 原来的触摸目标可能已被酒馆从文档移除，结束事件不一定能再冒泡到 window。
+        touch?.target?.removeEventListener('touchmove', onTouchMove, true);
+        for (const type of ['touchend', 'touchcancel']) touch?.target?.removeEventListener(type, onTouchEnd, true);
+        touch = null;
+        touching = false;
+    }
+
+    function onTouchMove(event) {
+        if (!touch || event.touches.length !== 1) return;
+        const finger = event.touches[0];
+        const dy = Math.abs(finger.clientY - touch.clientY);
+        if (!touching && (dy < 3 || dy < Math.abs(finger.clientX - touch.clientX))) return;
+        if (!touching) intent();
+        touching = true;
+    }
+
+    function onTouchEnd(event) {
+        const scrolling = touching;
+        releaseTouch();
+        if (!scrolling) return;
+        if (event.type === 'touchcancel') return finishMovement();
+        gestureUntil = now() + MOVE_MS;
+        endSoon();
+    }
+
+    function interrupt(keepTouch = false) {
+        finishEntry();
+        revision++;
+        gestureUntil = openUntil = shortcutUntil = 0;
+        smooth = touching = drag = false;
+        if (!keepTouch) releaseTouch();
+        wheel = appliedTop = null;
+        clearTimeout(idle);
+        clearTimeout(focusTimer);
+        if (frame != null) cancelAnimationFrame(frame);
+        frame = null;
     }
 
     function reset() {
         interrupt();
-        saved = origin = null;
+        manual = false;
+        origin = null;
+        setSpot(live() ? capture(chat) : null);
         onUpdate();
     }
 
-    function apply() {
-        frame = null;
-        if (!layout || document.hidden || !chat.clientHeight) return;
-        const { last, spot } = layout;
-        if (last.parentElement !== chat || !last.classList.contains('last_mes')) return stopLayout();
-        if (layout.waiting && context().isGenerating()) return;
-        if (layout.waiting) resume();
-        scrollToSpot(chat, spot);
-    }
-
-    function schedule() {
-        if (layout && frame == null && !document.hidden) frame = requestAnimationFrame(apply);
-    }
-
-    function resume() {
-        if (!layout) return;
-        clearTimeout(timer);
-        if (document.hidden) return;
-        if (layout.waiting && context().isGenerating()) {
-            // 有的扩展结束时只清理发送状态，不发 ENDED，补一次检查后停止等待。
-            timer = setTimeout(() => {
-                if (!context().isGenerating()) settleGeneration();
-                else timer = setTimeout(stopLayout, 30000);
-            }, SETTLE_MS);
-        } else {
-            layout.waiting = false;
-            timer = setTimeout(stopLayout, SETTLE_MS);
+    // 只记录实际读到的行。即使滚到最底，位置也不绑定到将来尚未追加的消息。
+    function bookmark(firstView = false) {
+        if (!settings.remember || !spot || !active() || !anchorItem) return;
+        const c = context();
+        if (c.chat[spot.id] !== anchorItem) return;
+        const current = identify(spot, c.chat);
+        if (!current) return;
+        current.count = firstView ? openedCount : c.chat.length;
+        sync.write(key, current, firstView);
+        remoteAt = sync.local(key)?.time ?? remoteAt;
+        if (!firstView && spot.id === c.chat.length - 1 && !anchorItem.is_user) {
+            sync.write(versionKey(key, current.id, current.swipe), current);
         }
-        mediaUntil = performance.now() + MEDIA_MS;
-        schedule();
     }
 
-    function opened() {
-        interrupt();
+    function rememberMovement() {
+        const at = capture(chat);
+        if (!at) return;
+        setSpot(at);
+        manual = true;
+        revision++;
+        onManual();
+        bookmark();
+    }
+
+    // 酒馆只渲染末尾一段历史。按需分批展开至真正阅读的消息。
+    async function expandHistory(target, current) {
+        if (!messageAt(chat, target.id) && chat.querySelector('#show_more_messages')) {
+            try {
+                const { showMoreMessages } = await import('/script.js');
+                while (current() && !messageAt(chat, target.id)) {
+                    const first = Number(chat.querySelector(':scope > .mes[mesid]')?.getAttribute('mesid'));
+                    if (!Number.isInteger(first) || first <= target.id || !showMoreMessages) break;
+                    await showMoreMessages(Math.min(first - target.id, HISTORY_BATCH));
+                    const next = Number(chat.querySelector(':scope > .mes[mesid]')?.getAttribute('mesid'));
+                    if (next >= first) break;
+                    if (next > target.id) await new Promise(resolve => requestAnimationFrame(resolve));
+                }
+            } catch {
+                if (active()) console.warn('[st-chat-reading] Could not expand message history');
+            }
+        }
+    }
+
+    // 表格重载时，等读到的旧消息重新出现才撤下原画面。期间的滚动由 quiet.delta 接回。
+    function prepareHistory() {
+        if (!spot || !anchorItem || !active() || !quiet.active() || !chat.querySelector('#show_more_messages')) return;
+        const list = context().chat;
+        const target = matchSpot(identify(spot, list, anchorItem), list);
+        if (!target || messageAt(chat, target.id)) return;
+        const last = latest(chat);
+        const same = () => active() && latest(chat) === last;
+        return expandHistory(target, () => same() && quiet.active()).then(same);
+    }
+
+    async function reveal(target, ticket, time = 0) {
+        if (!target || !active()) return;
+        if (!messageAt(chat, target.id)) await expandHistory(target, () => ticket === revision && active());
+        if (ticket !== revision || !active() || !messageAt(chat, target.id)) return;
+        if (time) remoteAt = time;
+        setSpot(target);
+        manual = true;
+        openUntil = now() + OPEN_MS;
+        restore();
+        schedule();
+        onUpdate();
+    }
+
+    function lastVersion() {
+        const list = context().chat;
+        const item = list.at(-1);
+        if (!item || item.is_user || !(item.swipes?.length > 1)) return null;
+        return versionKey(key, list.length - 1, item.swipe_id);
+    }
+
+    function chooseRecord(record, alternate) {
+        const list = context().chat;
+        if (record && matchSpot(record.spot, list)) return record;
+        // 切回旧版后没有再次滚动时，通用进度仍指向另一个版本，不能丢掉这一版自己的记录。
+        if (alternate && (!record || record.spot.id === list.length - 1)) return alternate;
+        return null;
+    }
+
+    async function resumeFromServer(version = null, returning = false, opening = null) {
+        if (!settings.remember || !settings.sync || !active() || quiet.active() || document.hidden) return;
+        if (returning && (composing || !canResume(context()))) return;
+        const ticket = revision;
+        const from = version ?? key;
+        const other = !version && lastVersion();
+        const records = await Promise.all([sync.read(from), other ? sync.read(other) : null]);
+        if (ticket !== revision || (opening && opening !== entry)) return;
+        if (returning && (composing || !canResume(context()))) return;
+        const count = records[0]?.spot.count ?? (records[0]?.spot.id + 1);
+        if (returning && settings.silent && records[0]?.time > remoteAt && count > context().chat.length) {
+            const current = () => ticket === revision && active() && settings.silent && settings.remember
+                && settings.sync && !document.hidden && !moving() && !selected(chat) && !quiet.active();
+            if (await canCatchUp(records[0].spot, signal, current, baseline) && current()) {
+                handoff = { key, ticket, record: records[0], integrity: context().chatMetadata?.integrity };
+                try {
+                    await context().reloadCurrentChat();
+                } catch {
+                    if (!signal.aborted) console.warn('[st-chat-reading] Chat handoff interrupted');
+                } finally {
+                    handoff = null;
+                }
+            }
+            return;
+        }
+        const record = chooseRecord(...records);
+        if (ticket !== revision || !record || !active() || !settings.remember || !settings.sync || document.hidden) return;
+        if (moving() || selected(chat) || quiet.active() || !latest(chat)) return;
+        if (record.time <= remoteAt) return;
+        const target = matchSpot(record.spot, context().chat);
+        if (!target || (version && version !== versionKey(key, target.id, target.swipe))) return;
+        // 较老的本地位置可能还在分批展开历史，不能让它迟到一步覆盖新位置。
+        await reveal(target, ++revision, record.time);
+    }
+
+    function finishEntry(token = entry) {
+        if (!token || token !== entry) return;
+        clearTimeout(token.timer);
+        entry = null;
+        chat.classList.remove('st-cr-entering');
+        onUpdate();
+    }
+
+    // 只在新聊天尚未呈现时短暂等待进度。超时后按本机位置读，慢响应留给下次接手。
+    // 同一聊天的刷新始终保留旧画面，不走这条路径。
+    async function enter(first, history) {
+        if (!first || !settings.silent || !settings.steady || document.hidden
+            || !(history || (settings.remember && settings.sync))) return resumeFromServer();
+        const token = entry = {};
+        chat.classList.add('st-cr-entering');
+        token.timer = setTimeout(() => finishEntry(token), ENTRY_MS);
+        try {
+            await Promise.all([history, resumeFromServer(null, false, token)]);
+        } finally {
+            finishEntry(token);
+        }
+    }
+
+    function opened(reloading = false, delta = 0, first = false) {
         const c = context();
         const next = conversation(c);
         const last = latest(chat);
-        messages = c.chat;
-        const tail = tailId(messages);
-        if (!next || next !== key || !last) saved = origin = null;
+        const same = next && next === key;
+        const transferring = same && handoff?.key === next;
+        const incoming = transferring && handoff.ticket === revision && Math.abs(delta) <= 1
+            && c.chat.length >= (handoff.record.spot.count ?? 0) && handoff.integrity === c.chatMetadata?.integrity
+            && exactMatch(handoff.record.spot, c.chat) && handoff.record.spot;
+        const prior = same && spot && anchorItem && (settings.steady || (settings.remember && manual))
+            ? matchSpot(identify(spot, c.chat, anchorItem), c.chat) : null;
+        const continued = same && !smooth && (moving() || touch) && { touching, drag, until: gestureUntil };
+        interrupt(Boolean(continued));
         key = next;
+        openedCount = c.chat.length;
+        baseline = null;
+        if (!same) {
+            origin = null;
+            remoteAt = 0;
+            manual = false;
+        }
         if (origin && !messageAt(chat, origin.id)) origin = null;
-        if (saved && (!settings.remember || saved.tail !== tail || (!saved.spot.end && !messageAt(chat, saved.spot.id)))) saved = null;
+        openedAt = now();
+        observeMessages();
+        if (!key || !last) {
+            setSpot(null);
+            onUpdate();
+            return;
+        }
+        const variant = lastVersion();
+        // 刚读取的进度也进了本机缓存。交接在途时，不得从这里绕过上面的二次核对。
+        const stored = !transferring && !prior && settings.remember && chooseRecord(sync.local(key), variant && sync.local(variant));
+        const target = incoming || prior || matchSpot(stored?.spot, c.chat);
+        if (incoming) remoteAt = handoff.record.time;
+        else if (stored && target) remoteAt = stored.time;
+        manual = Boolean(target && (incoming || manual || stored));
+        setSpot(target ?? (settings.open ? startOf(last, settings.gap) : capture(chat)));
+        openUntil = now() + OPEN_MS;
+        const history = target && !messageAt(chat, target.id) ? reveal(target, revision) : null;
+        restore();
+        // 短回复无法顶到屏幕上沿。记下面前实际显示的行，后面多出空间也别再挪了。
+        if (!target && settings.open && settings.steady && live() && atEnd()) setSpot(capture(chat) ?? spot);
+        if (delta && live()) {
+            chat.scrollBy({ top: delta, behavior: 'instant' });
+            appliedTop = lastTop = chat.scrollTop;
+            rememberMovement();
+        }
+        // 装回原处之后再交还手势。手指从旧正文划到新正文，仍是同一次滚动。
+        if (continued) {
+            touching = continued.touching;
+            drag = continued.drag;
+            gestureUntil = continued.until;
+            if (!touching && !drag) endSoon();
+        }
+        schedule();
         onUpdate();
-        if (!key || !last) return;
-
-        // 只根据读者主动滚动留下的书签恢复。此时旧 DOM 已被移除，不能再取 scrollTop。
-        const spot = saved?.spot ?? (settings.open ? startOf(last, settings.gap) : null);
-        if (!spot) return;
-        layout = { last, spot, waiting: c.isGenerating() };
-        sizes.observe(chat);
-        sizes.observe(last);
-        const target = messageAt(chat, spot.id);
-        if (target && target !== last) sizes.observe(target);
-        resume();
+        // 刷新同一会话不接管别处的进度。只有首次打开、切换聊天或设备重新成为前台才交接。
+        if (!same && !reloading) void enter(first, history);
     }
 
-    function settleGeneration() {
-        if (!layout?.waiting) return;
-        layout.waiting = false;
-        resume();
+    function focusChanged(event) {
+        if (event.type === 'blur' || document.hidden || (event.type !== 'focus' && !document.hasFocus())) {
+            finishEntry();
+            hadFocus = false;
+            revision++;
+            void sync.flush();
+            return;
+        }
+        schedule();
+        if (hadFocus) return;
+        hadFocus = true;
+        if (now() - openedAt < 250) return;
+        const ticket = revision;
+        clearTimeout(focusTimer);
+        focusTimer = setTimeout(() => {
+            if (ticket === revision && live() && !moving() && !selected(chat)) void resumeFromServer(null, true);
+        }, 90);
     }
 
-    function save(spot) {
-        if (spot) saved = { spot, tail: tailId(messages) };
-    }
-
-    function generated(moved) {
-        // 续写会更新 send_date，只延续本次生成中手动选过的位置。
-        if (!moved) saved = origin = null;
-        else if (saved) saved.tail = tailId(messages);
-        onUpdate();
-    }
-
-    function showReply() {
-        const last = latest(chat);
-        if (!last) return;
-        interrupt();
-        scrollToSpot(chat, startOf(last, settings.gap), settings.smooth);
-    }
-
-    function intend() {
+    function intent() {
+        finishEntry();
         if (!key) return;
-        reflow = null;
-        stopLayout();
-        recovery = null;
-        gestureTop = chat.scrollTop;
-        gestureUntil = performance.now() + 340;
+        revision++;
+        gestureUntil = now() + MOVE_MS;
+        if (quiet.active()) return;
+        smooth = false;
+        openUntil = 0;
+        appliedTop = null;
+        lastTop = chat.scrollTop;
+    }
+
+    function finishMovement() {
+        if (drag || touching) return;
+        clearTimeout(idle);
+        // 酒馆的 Ctrl + Shift 导航用 jQuery 逐帧赋值，每帧都可能触发 scrollend。
+        if (now() < shortcutUntil) {
+            idle = setTimeout(finishMovement, Math.ceil(shortcutUntil - now()));
+            return;
+        }
+        if (smooth && live()) rememberMovement();
+        smooth = false;
+        wheel = null;
+        gestureUntil = 0;
+        appliedTop = null;
+        schedule();
+    }
+
+    function endSoon() {
+        clearTimeout(idle);
+        idle = setTimeout(finishMovement, MOVE_MS);
     }
 
     function scrolled() {
         onUpdate();
-        if (layout && atEnd()) schedule();
-        // 脚本滚动同样会产生 isTrusted 的 scroll，必须先看到用户的操作和真实位移。
-        if (!key || recovery || (!dragging && performance.now() > gestureUntil)) return;
-        if (Math.abs(chat.scrollTop - gestureTop) < 0.5 || !latest(chat)) return;
-        gestureTop = chat.scrollTop;
-        gestureUntil = performance.now() + 160;
-        const spot = capture(chat);
-        if (!spot) return;
-        save(spot);
-        onManual();
-    }
-
-    function mediaLoaded(event) {
-        if (!event.target.matches?.('img, video, audio')) return;
-        if (layout) return schedule();
-        if (recovery || !saved || performance.now() > mediaUntil) return;
-        // 图片之后，浏览器和酒馆原生滚动可能各改一次位置。等两帧合并为一次纠正。
-        const token = recovery = saved;
-        requestAnimationFrame(() => requestAnimationFrame(() => {
-            if (token !== recovery) return;
-            recovery = null;
-            gestureUntil = 0;
-            if (token === saved && key === conversation(context())) scrollToSpot(chat, token.spot);
-        }));
-    }
-
-    function isReading() {
-        return Boolean(saved && !saved.spot.end && saved.tail === tailId(messages));
-    }
-
-    // 酒馆会按输入区高度差补偿滚动。切换常驻导航栏时保留原行，已在底部则贴底。
-    function keepPosition() {
-        const last = latest(chat);
-        if (!last || layout || !key) return;
-        const token = reflow = atEnd() ? { end: true } : capture(chat);
-        if (!token) return;
-        requestAnimationFrame(() => requestAnimationFrame(() => {
-            if (reflow !== token || last.parentElement !== chat) return;
-            reflow = null;
-            scrollToSpot(chat, token);
-            onUpdate();
-        }));
+        if (!live()) return;
+        const top = chat.scrollTop;
+        if (appliedTop != null && Math.abs(top - appliedTop) <= 1) {
+            appliedTop = null;
+            lastTop = top;
+            return;
+        }
+        appliedTop = null;
+        const diff = top - lastTop;
+        if (Math.abs(diff) < 0.5) return;
+        // 同一帧既有滚轮又有生成：不能把酒馆跳到底的位移当成读者翻页。
+        if (wheel && settings.steady && atEnd() && Math.abs(top - wheel.target) > 3 && now() < wheel.until) {
+            chat.scrollTop = wheel.target;
+            appliedTop = chat.scrollTop;
+        }
+        lastTop = chat.scrollTop;
+        if (moving()) {
+            if (!smooth) rememberMovement();
+            gestureUntil = now() + MOVE_MS;
+            endSoon();
+        } else if (retained()) {
+            restore();
+        } else {
+            setSpot(capture(chat));
+        }
     }
 
     function destinations() {
@@ -195,42 +469,201 @@ export function createReader(chat, settings, signal, onManual, onUpdate) {
         };
     }
 
-    function navigate(action) {
-        const target = destinations()[action];
-        if (!target) return;
+    function navigate(action, paragraph) {
+        const target = action === 'paragraph' ? paragraph : destinations()[action];
+        if (!target || !live()) return;
         interrupt();
         const before = origin || capture(chat);
         if (action === 'back') origin = null;
-        if (scrollToSpot(chat, target, settings.smooth)) {
+        if (move(target, settings.smooth)) {
             if (action !== 'back') origin = before;
-            save(target);
-            onManual();
+            smooth = settings.smooth && !matchMedia('(prefers-reduced-motion: reduce)').matches;
+            if (smooth) {
+                onManual();
+                endSoon();
+            } else {
+                rememberMovement();
+            }
         }
         onUpdate();
     }
 
-    listen(chat, 'wheel', event => { if (event.deltaY && !event.ctrlKey) intend(); }, true);
-    listen(chat, 'touchmove', intend, true);
+    function beforeGeneration() {
+        if (!live()) return;
+        revision++;
+        if (!settings.steady) return interrupt();
+        if (!manual || !spot) setSpot(capture(chat));
+        // 自动群聊、后台续写、新备选占位都不能作为阅读动作上传。
+        schedule();
+    }
+
+    function changed() {
+        if (!active() || !latest(chat)) return;
+        // 刚打开还没划动就收到下一条，换设备或整页刷新也应读到原处。
+        // 只记住被挤走的首屏，自动生成的楼层永远不能替代一次真正的翻页。
+        if (!manual && settings.steady && settings.remember && openedCount && spot?.id < openedCount
+            && context().chat.length > openedCount && !sync.local(key)) bookmark(true);
+        if (spot && !context().chat[spot.id]) {
+            setSpot(capture(chat));
+            origin = null;
+        }
+        schedule();
+        onUpdate();
+    }
+
+    function loaded() {
+        if (active() && settings.sync && settings.remember) baseline = metadataStamp(context());
+    }
+
+    function swiped(id) {
+        const index = Number(id);
+        const item = context().chat[index];
+        if (!active() || !item) return;
+        revision++;
+        origin = null;
+        if (spot?.id === index) {
+            interrupt();
+            const variant = versionKey(key, index, item.swipe_id);
+            const record = settings.remember && sync.local(variant);
+            const previous = matchSpot(record?.spot, context().chat);
+            remoteAt = previous ? record.time : 0;
+            manual = Boolean(previous);
+            const message = messageAt(chat, index);
+            setSpot(previous ?? startOf(message, settings.gap));
+            openUntil = now() + OPEN_MS;
+            restore();
+            if ((item.swipe_id ?? 0) < item.swipes?.length) void resumeFromServer(variant);
+        }
+        changed();
+    }
+
+    function showReply() {
+        if (settings.steady || !live()) return;
+        interrupt();
+        manual = false;
+        setSpot(startOf(latest(chat), settings.gap));
+        move(spot, settings.smooth);
+    }
+
+    function keepPosition() {
+        if (!live() || !key) return;
+        if (!spot || !settings.steady) setSpot(capture(chat));
+        openUntil = now() + OPEN_MS;
+        schedule();
+    }
+
+    function optionsChanged(option) {
+        chat.classList.toggle('st-cr-steady', settings.steady);
+        if (['remember', 'sync', 'reset'].includes(option)) {
+            revision++;
+            void sync.flush();
+        }
+        if (!settings.remember) manual = false;
+        if (option === 'steady') reset();
+        if (option === 'open' && !settings.open) openUntil = 0;
+        onUpdate();
+        schedule();
+    }
+
+    chat.classList.toggle('st-cr-steady', settings.steady);
+    observeLayout();
+    guardBottom(chat, signal, () => settings.steady && spot && now() > shortcutUntil && active());
+    // 连续重载时，前一次请求的延迟滚动可能落在临时画面上。只采纳有手势的位移。
+    quiet.motion?.(() => (touching || drag || now() <= gestureUntil) && (wheel || true));
+    listen(chat, 'wheel', event => {
+        if (!event.deltaY || event.ctrlKey) return;
+        intent();
+        const unit = event.deltaMode === 1 ? 20 : event.deltaMode === 2 ? chat.clientHeight : 1;
+        const initial = wheel && wheel.until > now() ? wheel.target : chat.scrollTop;
+        wheel = { target: Math.max(0, Math.min(chat.scrollHeight - chat.clientHeight, initial + event.deltaY * unit)), until: now() + 115 };
+        endSoon();
+    }, true);
+    listen(chat, 'touchstart', event => {
+        finishEntry();
+        wheel = null;
+        revision++;
+        releaseTouch();
+        touch = event.touches.length === 1 ? event.touches[0] : null;
+        if (!touch) {
+            gestureUntil = 0;
+        } else {
+            touch.target.addEventListener('touchmove', onTouchMove, { passive: true, capture: true });
+            for (const type of ['touchend', 'touchcancel']) {
+                touch.target.addEventListener(type, onTouchEnd, { passive: true, capture: true });
+            }
+        }
+    }, true);
+    for (const type of ['touchend', 'touchcancel']) listen(window, type, onTouchEnd);
     listen(chat, 'pointerdown', event => {
-        if (event.target.closest('summary, #show_more_messages, .mes_edit, input, textarea, button, [contenteditable]')) stopLayout();
+        finishEntry();
+        revision++;
         if (event.pointerType === 'mouse' && (event.target === chat || event.button === 1)) {
-            dragging = true;
-            intend();
+            wheel = null;
+            drag = true;
+            intent();
         }
     }, true);
     for (const type of ['pointerup', 'pointercancel', 'blur']) {
-        listen(window, type, () => { dragging = false; });
+        listen(window, type, () => {
+            if (!drag) return;
+            drag = false;
+            endSoon();
+        });
     }
     listen(document, 'keydown', event => {
+        if (!event.isComposing && event.ctrlKey && event.shiftKey && ['ArrowUp', 'ArrowDown'].includes(event.key)) {
+            wheel = null;
+            intent();
+            shortcutUntil = gestureUntil = now() + 450;
+            endSoon();
+            return;
+        }
         if (event.isComposing || event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;
         if (event.target !== document.body && !chat.contains(event.target)) return;
         if (event.target.closest('input, textarea, button, select, [contenteditable]')) return;
-        if (['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' '].includes(event.key)) intend();
-    });
+        if (['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' '].includes(event.key)) {
+            wheel = null;
+            intent();
+            endSoon();
+        }
+    }, true);
     listen(chat, 'scroll', scrolled);
-    for (const type of ['load', 'error', 'loadeddata']) listen(chat, type, mediaLoaded, true);
-    listen(document, 'visibilitychange', resume);
-    signal.addEventListener('abort', interrupt, { once: true });
+    listen(chat, 'scrollend', finishMovement);
+    listen(document, 'compositionstart', () => { composing = true; revision++; }, true);
+    listen(document, 'compositionend', () => { composing = false; }, true);
+    listen(document, 'input', event => {
+        if (event.target.id === 'send_textarea' || chat.contains(event.target)) revision++;
+    }, true);
+    // 媒体解码时尺寸可能比 ResizeObserver 提前一个动画帧变化。
+    for (const type of ['load', 'error', 'loadeddata', 'toggle']) {
+        listen(chat, type, () => { restore(); schedule(); }, true);
+    }
+    listen(window.visualViewport, 'resize', schedule);
+    listen(window, 'resize', schedule);
+    listen(document, 'visibilitychange', focusChanged);
+    listen(window, 'focus', focusChanged);
+    listen(window, 'blur', focusChanged);
+    listen(window, 'pageshow', focusChanged);
+    const messages = new MutationObserver(() => {
+        // 主动切换聊天时，原生界面会先清掉旧列表。趁它读取新聊天，并行取一次进度。
+        if (key && settings.silent && !document.hidden && !chat.childElementCount && !quiet.active() && !context().chat.length) {
+            sync.prefetch();
+        }
+        observeMessages();
+        schedule();
+    });
+    messages.observe(chat, { childList: true });
+    signal.addEventListener('abort', () => {
+        interrupt();
+        sizes.disconnect();
+        messages.disconnect();
+        observed.clear();
+        chat.classList.remove('st-cr-steady');
+    }, { once: true });
 
-    return { opened, interrupt, reset, generated, showReply, settleGeneration, navigate, destinations, keepPosition, isReading };
+    return {
+        opened, loaded, observeLayout, prepareHistory, interrupt, reset, beforeGeneration, swiped, changed, generated: changed, showReply,
+        settleGeneration: schedule, navigate, destinations, keepPosition, optionsChanged,
+        isReading: () => Boolean(manual && spot),
+    };
 }

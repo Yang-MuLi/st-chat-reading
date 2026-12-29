@@ -7,48 +7,136 @@
         <div class="inline-drawer-content">
             <div class="st-cr-options">
                 <label class="checkbox_label">
-                    <input type="checkbox" data-option="open">
-                    <span data-i18n="st-cr.open">Start at the last message when opening a chat</span>
+                    <input type="checkbox" data-option="steady">
+                    <span data-i18n="st-cr.steady">Stay in place as new messages arrive</span>
                 </label>
                 <label class="checkbox_label">
                     <input type="checkbox" data-option="remember">
-                    <span data-i18n="st-cr.remember">Keep reading position when the same chat reloads</span>
+                    <span data-i18n="st-cr.remember">Remember reading position</span>
                 </label>
                 <label class="checkbox_label">
-                    <input type="checkbox" data-option="after">
-                    <span data-i18n="st-cr.after">Go to the start of a completed reply</span>
+                    <input type="checkbox" data-option="sync">
+                    <span data-i18n="st-cr.sync">Sync reading position across devices</span>
                 </label>
-                <small data-i18n="st-cr.hint">Scrolling during generation keeps the current position. Refreshing the page clears it.</small>
+                <small class="st-cr-sync-hint" data-i18n="st-cr.sync-hint">Reading positions are saved to this SillyTavern account.</small>
                 <label class="checkbox_label">
-                    <input type="checkbox" data-option="keyboard">
-                    <span data-i18n="st-cr.keyboard">Prevent automatic keyboard opening on mobile</span>
+                    <input type="checkbox" data-option="silent">
+                    <span data-i18n="st-cr.silent">Keep the chat visible during reloads</span>
                 </label>
-                <hr>
-                <label class="st-cr-row">
-                    <span data-i18n="st-cr.nav">Navigation bar</span>
-                    <select data-option="navigation" class="text_pole">
-                        <option value="wand" data-i18n="st-cr.wand">Wand menu</option>
-                        <option value="pinned" data-i18n="st-cr.pinned">Above message input</option>
-                        <option value="hidden" data-i18n="st-cr.hidden">Hidden</option>
-                    </select>
-                </label>
-                <label class="st-cr-row">
-                    <span data-i18n="st-cr.gap">Top margin</span>
-                    <input type="range" data-option="gap" min="0" max="80" step="1">
-                    <span class="st-cr-value"></span>
-                </label>
-                <label class="checkbox_label">
-                    <input type="checkbox" data-option="smooth">
-                    <span data-i18n="st-cr.smooth">Smooth navigation and reply jumps</span>
-                </label>
+
+                <details class="st-cr-appearance">
+                    <summary data-i18n="st-cr.display">Text and navigation</summary>
+                    <div class="st-cr-devices" role="group" aria-label="Device" data-i18n="[aria-label]st-cr.device">
+                        <button type="button" data-device="desktop">
+                            <span class="fa-solid fa-desktop" aria-hidden="true"></span>
+                            <span data-i18n="st-cr.desktop">Desktop</span>
+                        </button>
+                        <button type="button" data-device="mobile">
+                            <span class="fa-solid fa-mobile-screen" aria-hidden="true"></span>
+                            <span data-i18n="st-cr.mobile">Mobile</span>
+                        </button>
+                    </div>
+                    <div class="st-cr-sample" role="group" aria-label="Preview" data-i18n="[aria-label]st-cr.preview">
+                        <div>
+                            <p data-i18n="st-cr.sample-1">The tide rose.</p>
+                            <p data-i18n="st-cr.sample-2">A lamp flickered.</p>
+                        </div>
+                    </div>
+                    <label class="st-cr-row">
+                        <span data-i18n="st-cr.size">Font size</span>
+                        <input type="range" data-option="fontSize">
+                        <span class="st-cr-value"></span>
+                    </label>
+                    <label class="st-cr-row">
+                        <span data-i18n="st-cr.line">Line height</span>
+                        <input type="range" data-option="lineHeight">
+                        <span class="st-cr-value"></span>
+                    </label>
+                    <label class="st-cr-row">
+                        <span data-i18n="st-cr.letter">Letter spacing</span>
+                        <input type="range" data-option="letterSpacing">
+                        <span class="st-cr-value"></span>
+                    </label>
+                    <label class="st-cr-row">
+                        <span data-i18n="st-cr.paragraph">Paragraph spacing</span>
+                        <input type="range" data-option="paragraphSpacing">
+                        <span class="st-cr-value"></span>
+                    </label>
+                    <label class="st-cr-row">
+                        <span data-i18n="st-cr.width">Text width</span>
+                        <input type="range" data-option="width">
+                        <span class="st-cr-value"></span>
+                    </label>
+                    <button type="button" class="menu_button st-cr-theme">
+                        <span class="fa-solid fa-rotate-left" aria-hidden="true"></span>
+                        <span data-i18n="st-cr.use-theme">Use theme typography</span>
+                    </button>
+                    <label class="st-cr-row">
+                        <span data-i18n="st-cr.nav">Navigation</span>
+                        <select data-option="navigation" class="text_pole">
+                            <option value="wand" data-i18n="st-cr.wand">Wand menu</option>
+                            <option value="pinned" data-i18n="st-cr.pinned">Above message input</option>
+                            <option value="sidebar" data-i18n="st-cr.sidebar">Sidebar with paragraphs</option>
+                            <option value="hidden" data-i18n="st-cr.hidden">Hidden</option>
+                        </select>
+                    </label>
+                    <label class="checkbox_label">
+                        <input type="checkbox" data-option="progress">
+                        <span data-i18n="st-cr.progress">Show reading progress</span>
+                    </label>
+                    <label class="checkbox_label">
+                        <input type="checkbox" data-option="immersive">
+                        <span data-i18n="st-cr.immersive">Hide input and side panels while reading</span>
+                    </label>
+                    <small class="st-cr-reveal-hint" data-i18n="st-cr.reveal-hint">Tap the text or press Esc to show the controls.</small>
+                </details>
+
+                <details class="st-cr-behavior">
+                    <summary data-i18n="st-cr.behavior">Chat and swipe options</summary>
+                    <label class="checkbox_label">
+                        <input type="checkbox" data-option="open">
+                        <span data-i18n="st-cr.open">Start at the last message without a saved position</span>
+                    </label>
+                    <label class="checkbox_label">
+                        <input type="checkbox" data-option="after">
+                        <span data-i18n="st-cr.after">Jump to the start of a completed reply</span>
+                    </label>
+                    <small class="st-cr-after-hint" data-i18n="st-cr.after-hint">Requires turning off “Stay in place”.</small>
+                    <label class="checkbox_label">
+                        <input type="checkbox" data-option="keyboard">
+                        <span data-i18n="st-cr.keyboard">Open the mobile keyboard on tap</span>
+                    </label>
+                    <label class="checkbox_label">
+                        <input type="checkbox" data-option="noSwipe">
+                        <span data-i18n="st-cr.no-swipe">Disable mobile swipe gestures for replies</span>
+                    </label>
+                    <label class="checkbox_label">
+                        <input type="checkbox" data-option="explicit">
+                        <span data-i18n="st-cr.explicit">Generate new swipes only with the + button</span>
+                    </label>
+                    <label class="st-cr-row">
+                        <span data-i18n="st-cr.gap">Top margin</span>
+                        <input type="range" data-option="gap" min="0" max="80" step="1">
+                        <span class="st-cr-value"></span>
+                    </label>
+                    <label class="checkbox_label">
+                        <input type="checkbox" data-option="smooth">
+                        <span data-i18n="st-cr.smooth">Smooth navigation</span>
+                    </label>
+                </details>
                 <button type="button" class="menu_button st-cr-reset">
                     <span class="fa-solid fa-arrow-rotate-left" aria-hidden="true"></span>
-                    <span data-i18n="st-cr.reset">Restore defaults</span>
+                    <span data-i18n="st-cr.reset">Restore all defaults</span>
                 </button>
             </div>
         </div>
     </div>
 </div>
+<div id="st-chat-reading-progress" role="progressbar" aria-label="Reading progress in loaded messages" data-i18n="[aria-label]st-cr.progress-tip" hidden><span></span></div>
+<button id="st-chat-reading-expand" type="button" aria-controls="form_sheld" hidden>
+    <span class="fa-solid fa-chevron-up" aria-hidden="true"></span>
+    <span data-i18n="st-cr.show-input">Show input</span>
+</button>
 <nav id="st-chat-reading-nav" aria-label="Chat Reading" data-i18n="[aria-label]st-cr.name">
     <button type="button" data-go="previous" title="Previous user message" data-i18n="[title]st-cr.previous-tip">
         <span class="fa-solid fa-chevron-up" aria-hidden="true"></span>
@@ -70,4 +158,9 @@
         <span class="fa-solid fa-arrow-rotate-left" aria-hidden="true"></span>
         <span data-i18n="st-cr.back">Back</span>
     </button>
+    <label class="st-cr-paragraph" hidden>
+        <span data-i18n="st-cr.locate">Paragraph</span>
+        <input type="range" data-paragraph min="1" step="1" title="Jump to a paragraph in this message" data-i18n="[title]st-cr.locate-tip">
+        <span class="st-cr-value"></span>
+    </label>
 </nav>

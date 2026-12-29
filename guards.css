@@ -1,0 +1,66 @@
+/* 稳读时由正文锚点补偿排版变化，避免浏览器也对同一次变化做补偿。 */
+#chat.st-cr-steady {
+    overflow-anchor: none;
+    scroll-behavior: auto;
+}
+
+/* 只接续初次加载的空档，让新聊天第一眼就落在阅读处。滚动区仍能接收手势。 */
+#chat.st-cr-entering > :not([data-stcr-quiet]) {
+    visibility: hidden !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+    transition: none !important;
+}
+
+#st-chat-reading-progress:has(~ #chat.st-cr-entering) {
+    visibility: hidden !important;
+}
+
+body > #toast-container > .toast.st-cr-table-notice {
+    display: none !important;
+}
+
+#chat.st-cr-explicit > .last_mes.last_swipe .swipeRightBlock > .swipe_right,
+body.hideAllSwipeButtons #chat .st-cr-new-swipe,
+#chat .mes:not(.last_mes) .st-cr-new-swipe {
+    display: none !important;
+}
+
+/* 生成放在正文下方，与浏览备选的箭头错开，避免连续点两下就发送请求。 */
+#chat .st-cr-new-swipe {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    align-self: center;
+    gap: .45em;
+    box-sizing: border-box;
+    margin: .45em auto .15em;
+    min-height: 2.25em;
+    border: 1px solid color-mix(in srgb, currentColor 27%, transparent);
+    border-radius: 1.15em;
+    padding: .28em .92em;
+    color: inherit;
+    font: inherit;
+    font-size: max(.82em, 13px);
+    line-height: 1.25;
+    background: transparent;
+    opacity: .78;
+    touch-action: manipulation;
+    cursor: pointer;
+}
+
+#chat .st-cr-new-swipe::before {
+    content: '+';
+    font-size: 1.2em;
+}
+
+#chat .st-cr-new-swipe:is(:hover, :focus-visible) {
+    background: color-mix(in srgb, currentColor 9%, transparent);
+    opacity: 1;
+}
+
+@media (pointer: coarse) {
+    #chat .st-cr-new-swipe {
+        min-height: 40px;
+    }
+}

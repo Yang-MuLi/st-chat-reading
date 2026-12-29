@@ -1,10 +1,14 @@
+import { createQuiet } from './quiet.js';
+import { createSync, cleanSync } from './sync.js';
+import { guardSwipes } from './guards.js';
+import { guardNotices } from './notices.js';
 import { createReader } from './reader.js';
 import { trackGeneration } from './generation.js';
 import { loadOptions, mountControls, clearOptions } from './ui.js';
 
 let active;
 
-function guardComposer(settings, signal) {
+function guardComposer(settings, signal, background) {
     let input, timeout;
     const disarm = () => {
         clearTimeout(timeout);
@@ -16,7 +20,7 @@ function guardComposer(settings, signal) {
     // 无需 blur、重写草稿或修改输入法状态，真实点按和正在输入的中文不受影响。
     function preventAutoFocus(event) {
         const field = event.currentTarget;
-        if (!settings.keyboard || event.isTrusted || field.inert || document.activeElement === field) return;
+        if (!(settings.keyboard || background()) || event.isTrusted || field.inert || document.activeElement === field) return;
         field.inert = true;
         queueMicrotask(() => { field.inert = false; });
     }
@@ -24,7 +28,7 @@ function guardComposer(settings, signal) {
     signal.addEventListener('abort', disarm, { once: true });
     return () => {
         disarm();
-        if (signal.aborted || !settings.keyboard || !SillyTavern.getContext().isMobile()) return;
+        if (signal.aborted || (!background() && !(settings.keyboard && SillyTavern.getContext().isMobile()))) return;
         input = document.getElementById('send_textarea');
         if (!input) return;
         // 连续重载会留下不止一次延迟点击，不能在第一次点击后就解除保护。
@@ -42,37 +46,66 @@ export async function activate() {
     const { signal } = active;
     const { eventTypes: events, eventSource } = SillyTavern.getContext();
     const settings = loadOptions();
-    let update;
-    const reader = createReader(chat, settings, signal, () => generation.manual(), () => update?.());
+    let update, background = false;
+    const quiet = createQuiet(chat, settings, signal);
+    const notices = guardNotices(settings, signal);
+    const sync = createSync(settings, signal);
+    if (SillyTavern.getContext().powerUserSettings?.auto_load_chat && !document.hidden && !chat.querySelector(':scope > .last_mes')) {
+        sync.prefetch();
+    }
+    const swipes = guardSwipes(chat, settings, signal);
+    const reader = createReader(chat, settings, signal, () => generation.manual(), () => update?.(), sync, quiet);
+    const change = reader.optionsChanged;
+    reader.optionsChanged = (...args) => {
+        change(...args);
+        notices();
+        swipes();
+        if (!settings.silent) quiet.stop();
+    };
     const generation = trackGeneration(reader, settings);
+    // 核心的作者注释在扩展之后初始化，会给群聊补齐五个默认字段。
+    // 等核心注册完再排到队尾，避免把这一步误判为本机尚未保存的修改。
+    const afterChange = () => { if (!signal.aborted) reader.loaded(); };
     const listeners = [
-        [events.CHAT_CHANGED, () => {
+        [events.APP_INITIALIZED, () => {
+            eventSource.makeLast(events.CHAT_CHANGED, afterChange);
+            reader.observeLayout();
+        }],
+        [events.CHAT_CHANGED, async () => {
             generation.cancel();
-            reader.opened();
+            const pending = reader.prepareHistory();
+            if (pending && !await pending) return;
+            background = quiet.opened();
+            swipes();
+            reader.opened(background, quiet.delta(), true);
         }, true],
-        [events.CHAT_LOADED, guardComposer(settings, signal), true],
+        [events.CHAT_LOADED, guardComposer(settings, signal, () => background), true],
         [events.GENERATION_AFTER_COMMANDS, generation.start],
         [events.GENERATION_ENDED, generation.ended],
         [events.GENERATION_STOPPED, generation.stopped],
         [events.CHARACTER_MESSAGE_RENDERED, generation.rendered],
         [events.GROUP_WRAPPER_STARTED, generation.groupStart],
         [events.GROUP_WRAPPER_FINISHED, generation.groupEnd],
-        [events.MESSAGE_SENT, reader.reset],
-        [events.MESSAGE_SWIPED, reader.reset],
-        [events.MESSAGE_DELETED, reader.reset],
-        [events.MESSAGE_EDITED, reader.reset],
-        [events.MORE_MESSAGES_LOADED, () => update?.()],
+        [events.MESSAGE_SWIPED, id => { swipes(); reader.swiped(id); }],
+        ...[events.MESSAGE_SENT, events.MESSAGE_RECEIVED, events.MESSAGE_EDITED, events.MESSAGE_DELETED,
+            events.MESSAGE_UPDATED, events.MORE_MESSAGES_LOADED, events.MESSAGE_SWIPE_DELETED, events.GENERATION_ENDED]
+            .map(type => [type, () => { swipes(); reader.changed(); }]),
     ].map(([type, callback, first]) => [type, (...args) => {
         if (!signal.aborted) return callback(...args);
     }, first]);
 
     signal.addEventListener('abort', () => {
         generation.cancel();
+        eventSource.removeListener(events.CHAT_CHANGED, afterChange);
         for (const [type, callback] of listeners) eventSource.removeListener(type, callback);
     }, { once: true });
     for (const [type, callback, first] of listeners) {
         if (first) eventSource.makeFirst(type, callback);
         else eventSource.on(type, callback);
+    }
+    if (chat.querySelector(':scope > .last_mes')) {
+        reader.opened();
+        reader.loaded();
     }
     update = await mountControls(settings, reader, signal);
 }
@@ -82,7 +115,8 @@ export function deactivate() {
     active = undefined;
 }
 
-export function clean() {
+export async function clean() {
     deactivate();
     clearOptions();
+    await cleanSync();
 }

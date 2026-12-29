@@ -9,9 +9,42 @@ export function conversation(context) {
     return JSON.stringify([context.groupId != null, owner, context.chatId]);
 }
 
-export function tailId(messages) {
-    const last = messages.at(-1);
-    return last && JSON.stringify([messages.length, last.swipe_id ?? 0, last.send_date, last.extra?.gen_id]);
+// 消息序号会因插入和删除而变化。用时间与版本指纹作二次校验，不持久化原文。
+function fingerprint(value) {
+    let result = 2166136261;
+    for (let i = 0; i < value.length; i++) result = Math.imul(result ^ value.charCodeAt(i), 16777619);
+    return result >>> 0;
+}
+
+function stamp(item) {
+    return fingerprint(JSON.stringify([item.send_date, item.is_user, item.extra?.gen_id]));
+}
+
+function mark(item) {
+    const text = String(item.mes ?? '');
+    return fingerprint(text.slice(0, 96) + '/' + text.length + '/' + text.slice(-48));
+}
+
+/** @param {object} spot 阅读位置 @param {object[]} messages 当前会话 */
+export function identify(spot, messages, item = messages[spot?.id]) {
+    return item ? { ...spot, stamp: stamp(item), mark: mark(item), swipe: item.swipe_id ?? 0 } : null;
+}
+
+/** 跨端、重开和切换分支时，不把原版本的位置套在另一篇回复上。 */
+export function matchSpot(spot, messages) {
+    if (!spot) return null;
+    const item = messages[spot.id];
+    const version = m => (m.swipe_id ?? 0) === (spot.swipe ?? 0);
+    const same = m => version(m) && stamp(m) === spot.stamp;
+    if (item && same(item) && mark(item) === spot.mark) return spot;
+    // 修改过的同一条消息优先使用原段落。邻近插入或删掉了一条时先找精确匹配。
+    for (let n = 1; n <= 96; n++) {
+        for (const id of [spot.id - n, spot.id + n]) {
+            const neighbor = messages[id];
+            if (neighbor && same(neighbor) && mark(neighbor) === spot.mark) return { ...spot, id };
+        }
+    }
+    return item && same(item) ? spot : null;
 }
 
 export function messageAt(chat, id) {
@@ -23,7 +56,7 @@ export function startOf(message, gap) {
 }
 
 // 酒馆的消息从上到下排列，长对话也只需测量少数几个元素。
-function crossing(nodes, line) {
+export function crossing(nodes, line) {
     let lo = 0;
     let hi = nodes.length;
     while (lo < hi) {
@@ -32,6 +65,46 @@ function crossing(nodes, line) {
         else hi = mid;
     }
     return lo;
+}
+
+// 同一段在手机上可能有几十行。只定位屏幕上沿那一个字符，避免跨端照搬像素距离。
+function character(rect, node, offset) {
+    const range = document.createRange();
+    range.setStart(node, offset);
+    range.setEnd(node, Math.min(node.length, offset + 1));
+    const box = range.getBoundingClientRect();
+    return box.height ? box.top - rect : null;
+}
+
+function lineAnchor(block, top, rect) {
+    if (rect.top >= top - 2 || rect.height < 32 || !block.firstChild) return;
+    const x = Math.min(rect.right - 1, rect.left + 4);
+    const y = Math.min(rect.bottom - 1, top + 5);
+    const caret = document.caretPositionFromPoint?.(x, y) ?? document.caretRangeFromPoint?.(x, y);
+    const node = caret?.offsetNode ?? caret?.startContainer;
+    if (node?.nodeType !== Node.TEXT_NODE || !block.contains(node) || !node.length) return;
+    const index = Math.min(node.length - 1, caret.offset ?? caret.startOffset);
+    const line = character(top, node, index);
+    if (line == null || Math.abs(line) > 50) return;
+    const prefix = document.createRange();
+    prefix.setStart(block, 0);
+    prefix.setEnd(node, index);
+    return { offset: prefix.toString().length, line };
+}
+
+function lineDelta(node, block, top) {
+    if (!Number.isInteger(block.offset) || !Number.isFinite(block.line)) return null;
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    let left = block.offset;
+    while (walker.nextNode()) {
+        const part = walker.currentNode;
+        if (left < part.length) {
+            const y = character(top, part, left);
+            return y == null ? null : y - block.line;
+        }
+        left -= part.length;
+    }
+    return null;
 }
 
 export function capture(chat) {
@@ -45,8 +118,9 @@ export function capture(chat) {
         const index = crossing(blocks, top + 1);
         const node = blocks[index];
         if (node) {
-            const y = node.getBoundingClientRect().top - top;
-            if (y <= 12) spot.block = { index, tag: node.tagName, y };
+            const rect = node.getBoundingClientRect();
+            const y = rect.top - top;
+            if (y <= 20) spot.block = { index, tag: node.tagName, y, ...lineAnchor(node, top, rect) };
         }
     }
     return spot;
@@ -62,7 +136,9 @@ function destination(chat, spot) {
         const useBlock = block && block.tagName === spot.block.tag && block.getClientRects().length;
         const node = useBlock ? block : message;
         const offset = useBlock ? spot.block.y : spot.y;
-        const delta = node.getBoundingClientRect().top - origin(chat) - offset;
+        const top = origin(chat);
+        const line = useBlock ? lineDelta(node, spot.block, top) : null;
+        const delta = line ?? (node.getBoundingClientRect().top - top - offset);
         target = Math.max(0, Math.min(chat.scrollTop + delta, end));
     }
     return Math.abs(target - chat.scrollTop) > 1 ? target : null;

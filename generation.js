@@ -24,7 +24,7 @@ export function trackGeneration(reader, settings) {
             || (type === 'continue' && reader.isReading());
         if (frame != null) cancelAnimationFrame(frame);
         frame = null;
-        reader.interrupt();
+        reader.beforeGeneration();
         turn = key ? { key, moved, rendered: null, ended: false } : null;
     }
 
@@ -54,7 +54,7 @@ export function trackGeneration(reader, settings) {
             const last = latest(document.getElementById('chat'));
             const matches = turn.key === conversation(c) && id === c.chat.length - 1
                 && item && !item.is_user && !item.is_system && last?.getAttribute('mesid') === String(id);
-            const shouldMove = matches && settings.after && !turn.moved && !c.streamingProcessor?.isStopped;
+            const shouldMove = matches && !settings.steady && settings.after && !turn.moved && !c.streamingProcessor?.isStopped;
             const moved = turn.moved;
             cancel();
             if (matches) reader.generated(moved);
