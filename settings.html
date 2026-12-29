@@ -1,0 +1,73 @@
+<div id="st-chat-reading-settings" class="extension_container">
+    <div class="inline-drawer">
+        <div class="inline-drawer-toggle inline-drawer-header">
+            <b data-i18n="st-cr.name">Chat Reading</b>
+            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+        </div>
+        <div class="inline-drawer-content">
+            <div class="st-cr-options">
+                <label class="checkbox_label">
+                    <input type="checkbox" data-option="open">
+                    <span data-i18n="st-cr.open">Start at the last message when opening a chat</span>
+                </label>
+                <label class="checkbox_label">
+                    <input type="checkbox" data-option="remember">
+                    <span data-i18n="st-cr.remember">Keep reading position when the same chat reloads</span>
+                </label>
+                <label class="checkbox_label">
+                    <input type="checkbox" data-option="after">
+                    <span data-i18n="st-cr.after">Go to the start of a completed reply</span>
+                </label>
+                <small data-i18n="st-cr.hint">Scrolling during generation keeps the current position. Refreshing the page clears it.</small>
+                <label class="checkbox_label">
+                    <input type="checkbox" data-option="keyboard">
+                    <span data-i18n="st-cr.keyboard">Prevent automatic keyboard opening on mobile</span>
+                </label>
+                <hr>
+                <label class="st-cr-row">
+                    <span data-i18n="st-cr.nav">Navigation bar</span>
+                    <select data-option="navigation" class="text_pole">
+                        <option value="wand" data-i18n="st-cr.wand">Wand menu</option>
+                        <option value="pinned" data-i18n="st-cr.pinned">Above message input</option>
+                        <option value="hidden" data-i18n="st-cr.hidden">Hidden</option>
+                    </select>
+                </label>
+                <label class="st-cr-row">
+                    <span data-i18n="st-cr.gap">Top margin</span>
+                    <input type="range" data-option="gap" min="0" max="80" step="1">
+                    <span class="st-cr-value"></span>
+                </label>
+                <label class="checkbox_label">
+                    <input type="checkbox" data-option="smooth">
+                    <span data-i18n="st-cr.smooth">Smooth navigation and reply jumps</span>
+                </label>
+                <button type="button" class="menu_button st-cr-reset">
+                    <span class="fa-solid fa-arrow-rotate-left" aria-hidden="true"></span>
+                    <span data-i18n="st-cr.reset">Restore defaults</span>
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+<nav id="st-chat-reading-nav" aria-label="Chat Reading" data-i18n="[aria-label]st-cr.name">
+    <button type="button" data-go="previous" title="Previous user message" data-i18n="[title]st-cr.previous-tip">
+        <span class="fa-solid fa-chevron-up" aria-hidden="true"></span>
+        <span data-i18n="st-cr.previous">Prev</span>
+    </button>
+    <button type="button" data-go="next" title="Next user message" data-i18n="[title]st-cr.next-tip">
+        <span class="fa-solid fa-chevron-down" aria-hidden="true"></span>
+        <span data-i18n="st-cr.next">Next</span>
+    </button>
+    <button type="button" data-go="latest" title="Start of last message" data-i18n="[title]st-cr.latest-tip">
+        <span class="fa-solid fa-book-open" aria-hidden="true"></span>
+        <span data-i18n="st-cr.latest">Last</span>
+    </button>
+    <button type="button" data-go="end" title="Bottom of chat" data-i18n="[title]st-cr.end-tip">
+        <span class="fa-solid fa-angles-down" aria-hidden="true"></span>
+        <span data-i18n="st-cr.end">End</span>
+    </button>
+    <button type="button" data-go="back" title="Return to reading position" data-i18n="[title]st-cr.back-tip">
+        <span class="fa-solid fa-arrow-rotate-left" aria-hidden="true"></span>
+        <span data-i18n="st-cr.back">Back</span>
+    </button>
+</nav>

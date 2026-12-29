@@ -1,0 +1,119 @@
+#st-chat-reading-settings .st-cr-options {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45em;
+    padding: 0.6em 0.3em 0.35em;
+}
+
+#st-chat-reading-settings .checkbox_label,
+#st-chat-reading-settings .st-cr-row {
+    display: flex;
+    align-items: center;
+    gap: 0.5em;
+    min-height: 2em;
+    margin: 0;
+    cursor: pointer;
+}
+
+#st-chat-reading-settings .st-cr-row > span:first-child {
+    flex: none;
+}
+
+#st-chat-reading-settings .st-cr-row :is(input, select) {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin: 0;
+}
+
+#st-chat-reading-settings .st-cr-value {
+    min-width: 3.2em;
+    text-align: end;
+    font-variant-numeric: tabular-nums;
+}
+
+#st-chat-reading-settings small {
+    display: block;
+    margin: -0.2em 0 0.4em 1.85em;
+    opacity: 0.8;
+    line-height: 1.5;
+}
+
+#st-chat-reading-settings hr {
+    width: 100%;
+    margin: 0.2em 0;
+}
+
+#st-chat-reading-settings .st-cr-reset {
+    align-self: flex-start;
+    display: flex;
+    align-items: center;
+    gap: 0.55em;
+    padding: 0.45em 0.75em;
+    width: auto;
+    color: inherit;
+}
+
+#st-chat-reading-nav:not([hidden]) {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 2px;
+    flex: none;
+    padding: 3px;
+    border-block: 1px solid var(--SmartThemeBorderColor);
+    color: var(--SmartThemeBodyColor);
+}
+
+#extensionsMenu > #st-chat-reading-nav {
+    min-width: min(17em, 85vw);
+    font-size: 0.88em;
+    border-top: 0;
+}
+
+#sheld > #st-chat-reading-nav {
+    z-index: 30;
+    background-color: var(--SmartThemeBlurTintColor);
+    backdrop-filter: blur(var(--SmartThemeBlurStrength));
+}
+
+#st-chat-reading-nav button {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.32em;
+    min-width: 0;
+    min-height: 44px;
+    padding: 0.32em 0;
+    color: inherit;
+    background: transparent;
+    border: 0;
+    border-radius: 6px;
+    font: inherit;
+    font-size: 0.85em;
+    line-height: 1.15;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+
+#st-chat-reading-nav button:disabled {
+    opacity: 0.38;
+    cursor: default;
+}
+
+#st-chat-reading-nav button:enabled:is(:hover, :focus-visible, :active) {
+    background-color: var(--SmartThemeBorderColor);
+}
+
+#st-chat-reading-nav button:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: -2px;
+}
+
+@media (min-width: 600px) {
+    #sheld > #st-chat-reading-nav button {
+        flex-direction: row;
+        gap: 0.65em;
+        min-height: 32px;
+        font-size: 0.93em;
+    }
+}

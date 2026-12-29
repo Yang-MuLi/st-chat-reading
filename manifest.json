@@ -1,7 +1,7 @@
 {
     "display_name": "阅读定位 · Chat Reading",
     "author": "Chat Reading contributors",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "homePage": "https://github.com/Yang-MuLi/st-chat-reading",
     "minimum_client_version": "1.20.2",
     "loading_order": 120,
@@ -12,6 +12,13 @@
     "hooks": {
         "activate": "activate",
         "disable": "deactivate",
-        "delete": "deactivate"
+        "delete": "deactivate",
+        "clean": "clean"
+    },
+    "css": "style.css",
+    "i18n": {
+        "zh-cn": "zh-cn.json",
+        "zh-hans": "zh-cn.json",
+        "zh": "zh-cn.json"
     }
 }

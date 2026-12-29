@@ -1,158 +1,88 @@
-// SillyTavern 1.20.2 会在 200 ms 后检查媒体，并在接下来 1 秒内再次滚到底部。
-const LAYOUT_WINDOW_MS = 1500;
-const FOCUS_WINDOW_MS = 1000;
-const PIXEL_TOLERANCE = 1;
+import { createReader } from './reader.js';
+import { trackGeneration } from './generation.js';
+import { loadOptions, mountControls, clearOptions } from './ui.js';
 
-let layout;
-let keyboard;
-let unsubscribe;
+let active;
 
-function stopAligning() {
-    layout?.abort();
-    layout = undefined;
-}
-
-function alignOnOpen(chatId) {
-    stopAligning();
-    if (!chatId) return;
-
-    const chat = document.getElementById('chat');
-    const message = chat?.querySelector(':scope > .mes.last_mes');
-    if (!message) return;
-
-    const controller = new AbortController();
-    const { signal } = controller;
-    layout = controller;
-    let frame = null;
-    let timeout;
-    let reading = false;
-    let movement = 0;
-    const { eventSource, eventTypes, isGenerating } = SillyTavern.getContext();
-    let finishing = isGenerating();
-
-    const atEnd = () => chat.scrollHeight - chat.clientHeight - chat.scrollTop <= PIXEL_TOLERANCE;
-    const current = () => !signal.aborted && message.parentElement === chat && message.classList.contains('last_mes');
-
-    function align() {
-        frame = null;
-        if (!current() || reading || (finishing && isGenerating())) return;
-        if (!chat.clientHeight || !message.getClientRects().length) return;
-        // 只在聊天区内滚动。短消息贴底即可，别给它补一屏空白。
-        const delta = message.getBoundingClientRect().top - chat.getBoundingClientRect().top - chat.clientTop;
-        const end = chat.scrollHeight - chat.clientHeight;
-        const target = Math.max(0, Math.min(chat.scrollTop + delta, end));
-        if (Math.abs(target - chat.scrollTop) > PIXEL_TOLERANCE) {
-            chat.scrollTo({ top: target, behavior: 'instant' });
-        }
-    }
-
-    function schedule() {
-        if (!signal.aborted && !reading && frame === null) frame = requestAnimationFrame(align);
-    }
-
-    function onInteraction(event) {
-        if (!chat.contains(event.target) || event.type === 'keydown') {
-            stopAligning();
-            return;
-        }
-        reading = true;
-        movement++;
-    }
-
-    function onMedia() {
-        if (!reading) return schedule();
-        // 图片到达时，酒馆可能在下一帧再次滚到底。只撤销紧跟这次加载的跳底，
-        // 读者继续滑动、切换聊天或开始生成后，旧位置就作废。
-        const position = chat.scrollTop;
-        const mark = movement;
-        requestAnimationFrame(() => requestAnimationFrame(() => {
-            if (current() && mark === movement && atEnd() && chat.scrollTop > position + PIXEL_TOLERANCE) {
-                chat.scrollTo({ top: position, behavior: 'instant' });
-            }
-        }));
-    }
-
-    function onVisible() {
+function guardComposer(settings, signal) {
+    let input, timeout;
+    const disarm = () => {
         clearTimeout(timeout);
-        if (document.hidden) return;
-        timeout = setTimeout(stopAligning, LAYOUT_WINDOW_MS);
-        schedule();
+        input?.removeEventListener('click', preventAutoFocus, true);
+        input = null;
+    };
+
+    // 酒馆在加载单聊后同步触发 click 和 focus。只在这个调用内跳过自动聚焦。
+    // 无需 blur、重写草稿或修改输入法状态，真实点按和正在输入的中文不受影响。
+    function preventAutoFocus(event) {
+        const field = event.currentTarget;
+        if (!settings.keyboard || event.isTrusted || field.inert || document.activeElement === field) return;
+        field.inert = true;
+        queueMicrotask(() => { field.inert = false; });
     }
 
-    // 分步填表可能在上一轮生成释放发送按钮之前重载同一聊天。
-    function onFinished() {
-        finishing = false;
-        schedule();
-    }
-    if (finishing) eventSource.on(eventTypes.GENERATION_ENDED, onFinished);
-    document.addEventListener('visibilitychange', onVisible, { signal });
-    for (const event of ['pointerdown', 'touchmove', 'wheel', 'keydown']) {
-        document.addEventListener(event, onInteraction, { capture: true, passive: true, signal });
-    }
-    chat.addEventListener('scroll', () => {
-        if (atEnd()) schedule();
-    }, { passive: true, signal });
-    for (const event of ['load', 'loadeddata', 'error']) {
-        chat.addEventListener(event, onMedia, { capture: true, signal });
-    }
-    const sizes = new ResizeObserver(schedule);
-    sizes.observe(chat);
-    sizes.observe(message);
-    signal.addEventListener('abort', () => {
-        clearTimeout(timeout);
-        eventSource.removeListener(eventTypes.GENERATION_ENDED, onFinished);
-        sizes.disconnect();
-        if (frame !== null) cancelAnimationFrame(frame);
-    }, { once: true });
-    onVisible();
-}
-
-function guardComposer() {
-    const input = document.getElementById('send_textarea');
-    if (!input || !SillyTavern.getContext().isMobile()) return;
-
-    keyboard?.abort();
-    const controller = new AbortController();
-    keyboard = controller;
-    const { signal } = controller;
-    const timeout = setTimeout(() => controller.abort(), FOCUS_WINDOW_MS);
-    signal.addEventListener('abort', () => clearTimeout(timeout), { once: true });
-
-    // 酒馆加载单聊后会连续调用 click 和 focus。只在这个同步调用内跳过聚焦，
-    // 保留原有的可编辑状态，也让手指点按、Tab 和正文编辑照常工作。
-    input.addEventListener('click', event => {
-        if (event.isTrusted || input.inert || document.activeElement === input) return;
-        input.inert = true;
-        queueMicrotask(() => { input.inert = false; });
-    }, { capture: true, signal });
-}
-
-/** 注册酒馆的聊天事件。重复启用时沿用原来的监听器。 */
-export function activate() {
-    if (unsubscribe) return;
-    const { eventTypes, eventSource } = SillyTavern.getContext();
-    const listeners = [
-        [eventTypes.CHAT_CHANGED, alignOnOpen],
-        [eventTypes.CHAT_LOADED, guardComposer],
-        [eventTypes.GENERATION_STARTED, (type, options, dryRun) => {
-            if (!dryRun && type !== 'quiet') stopAligning();
-        }],
-        [eventTypes.MESSAGE_SENT, stopAligning],
-        [eventTypes.MESSAGE_SWIPED, stopAligning],
-        [eventTypes.MESSAGE_DELETED, stopAligning],
-        [eventTypes.MESSAGE_EDITED, stopAligning],
-    ];
-    for (const [type, callback] of listeners) eventSource.on(type, callback);
-    unsubscribe = () => {
-        for (const [type, callback] of listeners) eventSource.removeListener(type, callback);
+    signal.addEventListener('abort', disarm, { once: true });
+    return () => {
+        disarm();
+        if (signal.aborted || !settings.keyboard || !SillyTavern.getContext().isMobile()) return;
+        input = document.getElementById('send_textarea');
+        if (!input) return;
+        // 连续重载会留下不止一次延迟点击，不能在第一次点击后就解除保护。
+        input.addEventListener('click', preventAutoFocus, true);
+        timeout = setTimeout(disarm, 1000);
     };
 }
 
-/** 释放本次打开聊天期间的所有监听和计时器。扩展不保存用户数据。 */
+/** 注册一次，禁用时连同面板、动画帧和所有临时事件一起移除。 */
+export async function activate() {
+    if (active) return;
+    const chat = document.getElementById('chat');
+    if (!chat) return;
+    active = new AbortController();
+    const { signal } = active;
+    const { eventTypes: events, eventSource } = SillyTavern.getContext();
+    const settings = loadOptions();
+    let update;
+    const reader = createReader(chat, settings, signal, () => generation.manual(), () => update?.());
+    const generation = trackGeneration(reader, settings);
+    const listeners = [
+        [events.CHAT_CHANGED, () => {
+            generation.cancel();
+            reader.opened();
+        }, true],
+        [events.CHAT_LOADED, guardComposer(settings, signal), true],
+        [events.GENERATION_AFTER_COMMANDS, generation.start],
+        [events.GENERATION_ENDED, generation.ended],
+        [events.GENERATION_STOPPED, generation.stopped],
+        [events.CHARACTER_MESSAGE_RENDERED, generation.rendered],
+        [events.GROUP_WRAPPER_STARTED, generation.groupStart],
+        [events.GROUP_WRAPPER_FINISHED, generation.groupEnd],
+        [events.MESSAGE_SENT, reader.reset],
+        [events.MESSAGE_SWIPED, reader.reset],
+        [events.MESSAGE_DELETED, reader.reset],
+        [events.MESSAGE_EDITED, reader.reset],
+        [events.MORE_MESSAGES_LOADED, () => update?.()],
+    ].map(([type, callback, first]) => [type, (...args) => {
+        if (!signal.aborted) return callback(...args);
+    }, first]);
+
+    signal.addEventListener('abort', () => {
+        generation.cancel();
+        for (const [type, callback] of listeners) eventSource.removeListener(type, callback);
+    }, { once: true });
+    for (const [type, callback, first] of listeners) {
+        if (first) eventSource.makeFirst(type, callback);
+        else eventSource.on(type, callback);
+    }
+    update = await mountControls(settings, reader, signal);
+}
+
 export function deactivate() {
-    unsubscribe?.();
-    unsubscribe = undefined;
-    stopAligning();
-    keyboard?.abort();
-    keyboard = undefined;
+    active?.abort();
+    active = undefined;
+}
+
+export function clean() {
+    deactivate();
+    clearOptions();
 }
