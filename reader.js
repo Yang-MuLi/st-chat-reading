@@ -55,8 +55,9 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     let origin = null;
     let originItem = null;
     let anchorItem = null;
-    let frame, idle, focusTimer, wheel, touch, touching, drag, smooth;
+    let frame, glideFrame, idle, focusTimer, wheel, touch, touching, drag, smooth;
     let gestureUntil = 0;
+    let keyMove = null;
     let shortcutUntil = 0;
     let openUntil = 0;
     let lastTop = chat.scrollTop;
@@ -80,7 +81,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     const active = () => !signal.aborted && key && conversation(context()) === key;
     const live = () => active() && !quiet.active() && !document.hidden && chat.clientHeight && latest(chat);
     const atEnd = () => chat.scrollHeight - chat.clientHeight - chat.scrollTop <= 1;
-    const moving = () => touching || drag || smooth || now() <= gestureUntil;
+    const moving = () => touching || drag || smooth || glideFrame != null || now() <= gestureUntil;
     const retained = () => settings.steady || now() < openUntil;
     const navigation = observeNavigation(chat, signal, () => {
         if (!live()) return;
@@ -168,6 +169,33 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         });
     }
 
+    function cancelGlide() {
+        if (glideFrame != null) cancelAnimationFrame(glideFrame);
+        glideFrame = null;
+    }
+
+    // 撤掉旧画面后，宿主和其他扩展仍可能占着主线程。首帧之前浏览器
+    // 还没机会交付滑动，不能按已经静止处理。只等原生位移，绝不补滚。
+    function awaitGlide() {
+        let until;
+        function check() {
+            const time = now();
+            until ??= time + 100;
+            if (!live() || time >= until) {
+                glideFrame = null;
+                restore();
+                return;
+            }
+            glideFrame = requestAnimationFrame(check);
+        }
+        glideFrame = requestAnimationFrame(check);
+    }
+
+    function cancelPendingInput() {
+        keyMove = null;
+        cancelGlide();
+    }
+
     function releaseTouch() {
         // 原来的触摸目标可能已被酒馆从文档移除，结束事件不一定能再冒泡到 window。
         touch?.target?.removeEventListener('touchmove', onTouchMove, true);
@@ -186,6 +214,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }
 
     function onTouchEnd(event) {
+        if (event.type === 'touchcancel') cancelPendingInput();
         const scrolling = touching;
         releaseTouch();
         if (!scrolling) return;
@@ -195,6 +224,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }
 
     function interrupt(keepTouch = false) {
+        cancelPendingInput();
         renaming?.finish(false);
         finishEntry();
         unloaded = null;
@@ -449,9 +479,9 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         const prior = same && previous && (settings.steady || (settings.remember && manual) || (reloading && delta))
             ? matchSpot(previous, c.chat, anchorItem) : null;
         // 松手后浏览器仍可能带着惯性往下走。只接续临时画面上尚在发生的真实手势。
-        const glide = same && reloading ? quiet.takeGlide?.() ?? 0 : 0;
+        const glide = same && reloading && quiet.takeGlide?.();
         const continued = same && !smooth && (moving() || touch || glide)
-            && { touching, drag, until: Math.max(glide, gestureUntil) };
+            && { touching, drag, until: gestureUntil };
         interrupt(Boolean(continued));
         key = next;
         integrity = c.chatMetadata?.integrity;
@@ -498,8 +528,13 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         if (continued) {
             touching = continued.touching;
             drag = continued.drag;
-            gestureUntil = glide ? Math.max(now() + 100, continued.until) : continued.until;
-            if (!touching && !drag) endSoon();
+            if (glide && !touching && !drag) {
+                // 只保留这一次交接。若此时轻点停住，不再沿用松手时的旧计时器。
+                awaitGlide();
+            } else {
+                gestureUntil = continued.until;
+                if (!touching && !drag) endSoon();
+            }
         }
         schedule();
         onUpdate();
@@ -509,6 +544,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
 
     function focusChanged(event) {
         if (event.type === 'blur' || document.hidden || (event.type !== 'focus' && !document.hasFocus())) {
+            cancelPendingInput();
             finishEntry();
             hadFocus = false;
             if (unloaded?.ticket === revision) {
@@ -535,10 +571,12 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         }, 90);
     }
 
-    function intent() {
+    function intent(keyName = null) {
+        cancelGlide();
         finishEntry();
         if (!key) return;
         revision++;
+        keyMove = keyName && { name: keyName, from: chat.scrollTop };
         gestureUntil = now() + MOVE_MS;
         if (quiet.active()) return;
         smooth = false;
@@ -547,8 +585,23 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         lastTop = chat.scrollTop;
     }
 
+    function reachedKeyTarget() {
+        if (!keyMove || !live() || now() > gestureUntil) return false;
+        const top = chat.scrollTop;
+        if (top === lastTop) return false;
+        if (keyMove.name === 'End') return atEnd();
+        if (keyMove.name === 'Home') return top <= 1;
+        if (keyMove.name !== 'PageUp' && keyMove.name !== 'PageDown') return false;
+        // 翻页只接收已经开始、方向一致且合计不超过一屏的收尾位移。
+        const direction = keyMove.name === 'PageUp' ? -1 : 1;
+        const moved = direction * (lastTop - keyMove.from);
+        const tail = direction * (top - lastTop);
+        return tail > 0 && tail <= moved && moved + tail <= chat.clientHeight + 1;
+    }
+
     function finishMovement(event) {
         if (drag || touching) return;
+        cancelGlide();
         // 交还正文时旧定位的 scrollend 可能夹在新 wheel 和它的首次位移之间。
         // 保留这次意图，等原生滚动或已有的空闲计时器结束，不代替浏览器补滚。
         if (event?.type === 'scrollend' && wheel?.until > now() && chat.scrollTop === wheel.from) return;
@@ -558,6 +611,13 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
             idle = setTimeout(finishMovement, Math.ceil(shortcutUntil - now()));
             return;
         }
+        // 键盘滚动时，浏览器可能先派发 scrollend，最后一个 scroll 才到。
+        // 只接收这次按键对应的终点，避免把末尾几像素纠正回上一帧。
+        if (event?.type === 'scrollend' && reachedKeyTarget()) {
+            lastTop = chat.scrollTop;
+            rememberMovement();
+        }
+        keyMove = null;
         if (smooth && live()) rememberMovement();
         smooth = false;
         wheel = null;
@@ -583,6 +643,12 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         appliedTop = null;
         const diff = top - lastTop;
         if (Math.abs(diff) < 0.5) return;
+        // 按键明确要求向上时，迟到的宿主跳底不属于本次翻页。
+        if (keyMove && settings.steady && diff > 0 && atEnd() && ['Home', 'PageUp', 'ArrowUp'].includes(keyMove.name)) {
+            finishMovement();
+            restore();
+            return;
+        }
         const selecting = navigation.selecting(diff);
         if (!moving() && !selecting && navigation.startsJump(lastTop, top)) {
             // 继续酒馆已经启动的动画，只在抵达时记位。
@@ -597,6 +663,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         }
         lastTop = chat.scrollTop;
         if (moving()) {
+            cancelGlide();
             if (!smooth) rememberMovement();
             gestureUntil = now() + MOVE_MS;
             endSoon();
@@ -713,6 +780,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }
 
     function optionsChanged(option) {
+        if (!settings.silent) cancelGlide();
         chat.classList.toggle('st-cr-steady', settings.steady);
         if (['remember', 'sync', 'reset'].includes(option)) {
             revision++;
@@ -739,6 +807,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         endSoon();
     }, true);
     listen(chat, 'touchstart', event => {
+        cancelPendingInput();
         finishEntry();
         wheel = null;
         revision++;
@@ -771,6 +840,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         });
     }
     listen(document, 'keydown', event => {
+        cancelPendingInput();
         if (!event.isComposing && event.ctrlKey && event.shiftKey && ['ArrowUp', 'ArrowDown'].includes(event.key)) {
             wheel = null;
             intent();
@@ -783,16 +853,19 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         if (event.target.closest('input, textarea, button, select, [contenteditable]')) return;
         if (['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' '].includes(event.key)) {
             wheel = null;
-            intent();
+            intent(event.isTrusted ? event.key : null);
             endSoon();
         }
     }, true);
     listen(chat, 'scroll', scrolled);
     listen(chat, 'scrollend', finishMovement);
-    listen(document, 'compositionstart', () => { composing = true; revision++; }, true);
+    listen(document, 'compositionstart', () => { cancelPendingInput(); composing = true; revision++; }, true);
     listen(document, 'compositionend', () => { composing = false; }, true);
     listen(document, 'input', event => {
-        if (event.target.id === 'send_textarea' || chat.contains(event.target)) revision++;
+        if (event.target.id === 'send_textarea' || chat.contains(event.target)) {
+            if (event.isTrusted) cancelPendingInput();
+            revision++;
+        }
     }, true);
     // 媒体解码时尺寸可能比 ResizeObserver 提前一个动画帧变化。
     for (const type of ['load', 'error', 'loadeddata', 'toggle']) {

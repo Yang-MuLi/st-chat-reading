@@ -510,7 +510,7 @@ export function createQuiet(chat, settings, signal) {
     let progress = 0;
     let delta = 0;
     let touchMotion = false;
-    let glideUntil = 0;
+    let carryTouch = false;
     const observer = new MutationObserver(changed);
     const listen = (target, type, handler) => target.addEventListener(type, handler, { passive: true, signal });
 
@@ -538,7 +538,7 @@ export function createQuiet(chat, settings, signal) {
         pending = selection = movedSpot = null;
         delta = 0;
         touchMotion = false;
-        glideUntil = 0;
+        carryTouch = false;
     }
 
     function stop() {
@@ -582,6 +582,10 @@ export function createQuiet(chat, settings, signal) {
         pending.base = chat.scrollTop - pending.moved;
     }
 
+    // 上一帧手指确实还在滑动。装回正文时主线程可能忙过整个计时窗口，
+    // 最后一次 follow 和交还手势必须按同一帧判断，否则会先把位移抹掉。
+    const gliding = () => Boolean(touchMotion && pending?.moved && pending.glideUntil > pending.lastFrame);
+
     // 连续重载时，上一轮的 scrollChatToBottom 可能到下一帧才执行。
     // 在绘制前拦住它。只累积读者的位移，手指抬起后的连续惯性滚动也算。
     function follow() {
@@ -592,7 +596,7 @@ export function createQuiet(chat, settings, signal) {
         if (top === expected) return;
         const input = motion?.();
         const time = performance.now();
-        if (!input && time >= pending.glideUntil) {
+        if (!input && time >= pending.glideUntil && !gliding()) {
             chat.scrollTo({ top: expected, behavior: 'instant' });
             return;
         }
@@ -681,10 +685,8 @@ export function createQuiet(chat, settings, signal) {
         const same = Boolean(pending && valid() && chat.querySelector(':scope > .mes'));
         const target = same && reveal();
         const moved = pending?.moved;
-        // 酒馆同步装回消息可能占掉几帧。用上一次实际绘制时的状态交接，
-        // scrollend 或手势取消仍立即生效。剩余距离只由浏览器的原生惯性决定。
-        const glide = touchMotion && moved && pending.glideUntil > pending.lastFrame
-            ? performance.now() + 100 : 0;
+        // 同一个 CHAT_CHANGED 回调同步取走这次手势。装回正文耗时不算作静止。
+        const glide = same && gliding();
         const marks = pending?.selection;
         if (same) finish();
         else stop();
@@ -698,7 +700,7 @@ export function createQuiet(chat, settings, signal) {
         if (same) {
             delta = moved;
             movedSpot = target;
-            glideUntil = glide;
+            carryTouch = glide;
             restoreSelection(chat, marks);
         }
         return same;
@@ -720,6 +722,9 @@ export function createQuiet(chat, settings, signal) {
         listen(chat, 'touchmove', event => { touchMotion = event.isTrusted && event.touches.length === 1; });
         for (const type of ['touchstart', 'touchcancel', 'wheel', 'scrollend']) {
             listen(chat, type, () => { touchMotion = false; });
+        }
+        for (const type of ['keydown', 'compositionstart']) {
+            listen(document, type, () => { touchMotion = false; });
         }
         listen(chat, 'scroll', () => {
             if (!pending && chat.childElementCount) {
@@ -766,9 +771,9 @@ export function createQuiet(chat, settings, signal) {
     }
 
     function takeGlide() {
-        const until = glideUntil;
-        glideUntil = 0;
-        return until > performance.now() ? until : 0;
+        const result = carryTouch;
+        carryTouch = false;
+        return result;
     }
 
     return { opened, reloading, refresh, realign, active: () => Boolean(pending), delta: () => delta, takeSpot, takeGlide, earlier: () => pending?.earlier() ?? 0,
