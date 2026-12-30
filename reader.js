@@ -1,4 +1,4 @@
-import { canMove, capture, conversation, createTail, identify, latest, matchSpot, messageAt, nearbyTurns, renameKeys, renamePairs, scrollToSpot, startOf, versionOf } from './anchors.js';
+import { canMove, capture, conversation, createTail, identify, latest, matchSpot, messageAt, nearbyTurns, renameKeys, renamePairs, scrollToSpot, startOf, variantKey, versionOf } from './anchors.js';
 import { canCatchUp, canResume, exactMatch, metadataStamp } from './handoff.js';
 import { observeNavigation } from './navigation.js';
 
@@ -83,7 +83,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     const listen = (node, event, handler, capture = false) =>
         node?.addEventListener(event, handler, { signal, capture, passive: true });
     const active = c => !signal.aborted && key && conversation(c ?? context()) === key;
-    const live = c => active(c) && !quiet.active() && !document.hidden && chat.clientHeight && latest(chat);
+    const live = c => !document.hidden && !quiet.active() && active(c) && chat.clientHeight && latest(chat);
     const atEnd = () => chat.scrollHeight - chat.clientHeight - chat.scrollTop <= 1;
     // 滚轮与画面位移可以分批送达。只等同方向、尚未走完的那一段，不把
     // 主线程忙过 300 毫秒当成松手，也不让一次旧手势放行之后的脚本跳转。
@@ -100,9 +100,18 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         rememberMovement();
         onUpdate();
     }, () => settings.steady && spot && !moving() && live());
-    let sizes;
+    let sizes, avatarHeight, layoutPending = false;
     const observed = new Set();
+    // 后台不跟着每个流式片段或图片重算正文。保留一次待核对标记。
+    function deferLayout() {
+        if (!document.hidden) return false;
+        layoutPending = true;
+        return true;
+    }
+
     function resized() {
+        if (deferLayout()) return;
+        layoutPending = false;
         // ResizeObserver 在布局之后、绘制之前运行。图片、折叠、键盘和流式更新都走同一条路径。
         if (quiet.active()) quiet.realign?.();
         else restore(true);
@@ -131,6 +140,14 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }
 
     function observeMessages(records) {
+        // 整页卸下后只剩临时画面，逐条解除几百个观察没有必要。
+        if (observed.size && (chat.childElementCount === 0
+            || (chat.childElementCount === 1 && chat.firstElementChild?.hasAttribute('data-stcr-quiet')))) {
+            sizes.disconnect();
+            observed.clear();
+            sizes.observe(chat);
+            return;
+        }
         // 同一批里可能先删再插、移动或临时加一条。按回调时的位置判断，
         // 不为单条变化重扫前面已展开的全部历史。
         if (records?.length && records.every(record => record.addedNodes && record.removedNodes)) {
@@ -149,12 +166,11 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         if (!target?.block) tail.clear();
         spot = target;
         quiet.track?.(target);
-        anchorItem = list && list[target.id];
+        anchorItem = target && list?.[target.id];
         anchorCount = list?.length ?? 0;
     }
 
-    function setOrigin(target) {
-        const list = context().chat;
+    function setOrigin(target, list = target && context().chat) {
         origin = target && identify(target, list);
         originItem = origin && list[origin.id];
     }
@@ -173,15 +189,15 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     function relink(list) {
         if (origin && originItem && list[origin.id] !== originItem) {
             const id = list.indexOf(originItem);
-            setOrigin(id < 0 ? null : { ...origin, id });
+            setOrigin(id < 0 ? null : { ...origin, id }, list);
         }
         if (!spot || !anchorItem || list[spot.id] === anchorItem) return;
         const index = list.indexOf(anchorItem);
-        if (index !== -1) setSpot({ ...spot, id: index });
+        if (index !== -1) setSpot({ ...spot, id: index }, list);
     }
 
     function restore(reflow = false) {
-        if (!spot || !retained()) return;
+        if (!spot || !retained() || document.hidden || quiet.active()) return;
         if (moving()) {
             // 读者仍在滑动时，只有明确的布局变化能触发校正。尚未交付的真实
             // 位移优先，唯独新底部比上一帧更靠上，说明是浏览器强制截短了位置。
@@ -197,11 +213,30 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }
 
     function schedule() {
-        if (frame != null || signal.aborted || !spot || document.hidden) return;
+        if (signal.aborted || !spot || deferLayout() || frame != null) return;
         frame = requestAnimationFrame(() => {
             frame = null;
-            restore();
+            const avatars = avatarHeight != null;
+            avatarHeight = null;
+            restore(avatars);
         });
+    }
+
+    function mediaReady(event) {
+        if (!spot || !retained() || deferLayout() || quiet.active()) return;
+        // 只合并酒馆头像的重复加载。上文的正文图片、折叠块即使同帧出现，
+        // 也得在下一格滚轮之前校正，不能把它们改变的高度记成阅读进度。
+        const image = event.target;
+        const avatar = event.type === 'load' && image.tagName === 'IMG'
+            && image.matches('.mes > .mesAvatarWrapper > .avatar > img') && image.closest('.mes').parentElement === chat;
+        const height = avatar ? chat.scrollHeight : null;
+        // 上文和下文等量伸缩时，页面总高可以不变。仍要核对实际读到的行，
+        // 靠近底部时还需要重新算留白，交给完整的校正流程。
+        if (avatar && avatarHeight === height && lastTop === chat.scrollTop
+            && height - chat.clientHeight - lastTop > 1 && !canMove(chat, spot)) return;
+        avatarHeight = height;
+        restore(true);
+        schedule();
     }
 
     function cancelGlide() {
@@ -288,6 +323,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         clearTimeout(focusTimer);
         if (frame != null) cancelAnimationFrame(frame);
         frame = null;
+        avatarHeight = null;
     }
 
     function reset() {
@@ -306,14 +342,14 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         if (!current) return;
         current.count = firstView ? openedCount : c.chat.length;
         const variant = !firstView && spot.id === c.chat.length - 1 && !anchorItem.is_user
-            ? versionOf(key, anchorItem).key : null;
+            ? variantKey(key, anchorItem, current) : null;
         remoteAt = sync.write(key, current, firstView, variant) ?? sync.local(key)?.time ?? remoteAt;
     }
 
     function rememberMovement(known = null, c = context()) {
         if (smooth && navigation.jumping()) {
             if (!navigation.arrived()) return;
-            if (!origin) setOrigin(spot);
+            if (!origin) setOrigin(spot, c.chat);
         }
         // 末尾空白在正文之后，先量这一帧的文字，再收回已经翻过的空白，
         // 避免在同一次滚动里刚改完样式就强制重新排版。
@@ -403,8 +439,8 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         onUpdate();
     }
 
-    function lastVersion() {
-        const item = context().chat.at(-1);
+    function lastVersion(c = context()) {
+        const item = c.chat.at(-1);
         // 删到只剩一个版本时，通用进度可能还属于已经删掉的那个。
         return item && !item.is_user && item.swipes?.length ? versionOf(key, item) : null;
     }
@@ -412,8 +448,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     const localVersion = variant => variant && sync.local(variant.key, variant.legacy);
     const readVersion = (variant, batch) => variant ? sync.read(variant.key, variant.legacy, batch) : null;
 
-    function chooseRecord(record, alternate) {
-        const list = context().chat;
+    function chooseRecord(record, alternate, list = context().chat) {
         if (record && matchSpot(record.spot, list)) return record;
         // 切回旧版后没有再次滚动时，通用进度仍指向另一个版本，不能丢掉这一版自己的记录。
         if (alternate && (!record || record.spot.id === list.length - 1 || record.spot.id === record.spot.count - 1)) return alternate;
@@ -575,7 +610,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         }
         if (origin) {
             const back = matchSpot(origin, c.chat);
-            setOrigin(back && messageAt(chat, back.id) ? back : null);
+            setOrigin(back && messageAt(chat, back.id) ? back : null, c.chat);
         }
         openedAt = now();
         observeMessages();
@@ -584,20 +619,19 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
             onUpdate();
             return;
         }
-        const variant = lastVersion();
         // 刚读取的进度也进了本机缓存。交接在途时，不得从这里绕过上面的二次核对。
-        const stored = !transferring && !prior && settings.remember && chooseRecord(sync.local(key), localVersion(variant));
+        const stored = !transferring && !prior && settings.remember && chooseRecord(sync.local(key), localVersion(lastVersion(c)), c.chat);
         const target = moved || incoming || prior || matchSpot(stored?.spot, c.chat);
         if (incoming) remoteAt = handoff.record.time;
         else if (stored && target) remoteAt = stored.time;
         const deferred = target && !messageAt(chat, target.id);
         manual = Boolean(target && !deferred && (incoming || manual || stored));
-        setSpot(target && !deferred ? target : (settings.open ? startOf(last, settings.gap) : capture(chat)));
+        setSpot(target && !deferred ? target : (settings.open ? startOf(last, settings.gap) : capture(chat)), c.chat);
         openUntil = now() + OPEN_MS;
         const history = deferred ? localHistory(target) : null;
         restore();
         // 短回复无法顶到屏幕上沿。记下面前实际显示的行，后面多出空间也别再挪了。
-        if ((!target || deferred) && settings.open && settings.steady && live() && atEnd()) setSpot(capture(chat) ?? spot);
+        if ((!target || deferred) && settings.open && settings.steady && live(c) && atEnd()) setSpot(capture(chat) ?? spot, c.chat);
         if ((moved || delta) && live()) {
             if (!moved) chat.scrollBy({ top: delta, behavior: 'instant' });
             appliedTop = lastTop = chat.scrollTop;
@@ -625,6 +659,8 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }
 
     function focusChanged(event) {
+        // 切回时若上文在后台变高，先按原文定位，避免第一帧的其他回调读到旧坐标。
+        if (layoutPending && !document.hidden) resized();
         if (event.type === 'blur' || document.hidden || (event.type !== 'focus' && !document.hasFocus())) {
             cancelPendingInput();
             finishEntry();
@@ -770,6 +806,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }
 
     function scrolled(event) {
+        if (deferLayout()) return;
         onUpdate();
         // 同步处理这一次位移时共用酒馆上下文。下一次事件仍要核对当前聊天。
         const c = context();
@@ -842,12 +879,13 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         if (!key || !last) return {};
         const turns = nearbyTurns(chat, settings.gap);
         const start = startOf(last, settings.gap);
+        const end = atEnd();
         return {
             available: true,
             previous: chat.scrollTop > 1 && turns.previous,
-            next: !atEnd() && turns.next,
-            latest: canMove(chat, start) && start,
-            end: atEnd() ? null : { end: true },
+            next: !end && turns.next,
+            latest: canMove(chat, start, last) && start,
+            end: end ? null : { end: true },
             back: origin,
         };
     }
@@ -881,14 +919,15 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }
 
     function changed() {
-        if (!active() || !latest(chat)) return;
-        if (!quiet.active()) relink(context().chat);
+        const c = context();
+        if (!active(c) || !latest(chat)) return;
+        if (!quiet.active()) relink(c.chat);
         // 刚打开还没划动就收到下一条，换设备或整页刷新也应读到原处。
         // 只记住被挤走的首屏，自动生成的楼层永远不能替代一次真正的翻页。
         if (!manual && settings.steady && settings.remember && openedCount && spot?.id < openedCount
-            && context().chat.length > openedCount && !sync.local(key)) bookmark(true);
-        if (spot && !context().chat[spot.id] && !quiet.active()) {
-            setSpot(capture(chat));
+            && c.chat.length > openedCount && !sync.local(key)) bookmark(true, c);
+        if (spot && !c.chat[spot.id] && !quiet.active()) {
+            setSpot(capture(chat), c.chat);
             setOrigin(null);
         }
         schedule();
@@ -896,9 +935,10 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }
 
     function loaded() {
-        if (!active()) return;
-        integrity = context().chatMetadata?.integrity;
-        if (settings.sync && settings.remember) baseline = metadataStamp(context());
+        const c = context();
+        if (!active(c)) return;
+        integrity = c.chatMetadata?.integrity;
+        if (settings.sync && settings.remember) baseline = metadataStamp(c);
     }
 
     function swiped(id) {
@@ -965,6 +1005,8 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     chat.classList.toggle('st-cr-steady', settings.steady);
     observeLayout();
     guardBottom(chat, signal, () => settings.steady && spot && now() > shortcutUntil && active(), navigation.written);
+    // 表格没有按时回来时，临时栏消失也会改变末页高度。
+    quiet.onTableExpire?.(() => restore(true));
     // 连续重载时，前一次请求的延迟滚动可能落在临时画面上。只采纳有手势的位移。
     quiet.motion?.((expected, top) => {
         const diff = top - expected;
@@ -1064,7 +1106,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }, true);
     // 媒体解码时尺寸可能比 ResizeObserver 提前一个动画帧变化。
     for (const type of ['load', 'error', 'loadeddata', 'toggle']) {
-        listen(chat, type, () => { restore(true); schedule(); }, true);
+        listen(chat, type, mediaReady, true);
     }
     listen(window.visualViewport, 'resize', schedule);
     listen(window, 'resize', schedule);

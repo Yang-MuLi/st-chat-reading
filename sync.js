@@ -16,7 +16,6 @@ const FUTURE_MS = 3000;
 const ticks = () => globalThis.performance?.now() ?? Date.now();
 // 存储时只写数字编号。旧记录会按这张表解码，新增标签请追加到末尾。
 const tags = 'P DIV UL OL LI BLOCKQUOTE PRE CODE TABLE DETAILS SUMMARY HR IMG FIGURE H1 H2 H3 H4 H5 H6 SPAN BR DL DT DD SECTION ARTICLE ASIDE A STRONG EM I B VIDEO AUDIO'.split(' ');
-const encode = data => JSON.stringify(data, (key, value) => key === 'tag' ? tags.indexOf(value) : value);
 const unsigned = n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
 const hash = value => SillyTavern.libs.sha256(value).slice(0, 32);
 const filePath = name => '/user/files/' + name;
@@ -32,7 +31,9 @@ function namespace(handle = accountHandle()) {
 }
 
 // 每个字段都重新挑出来，避免把未来新增的 DOM、消息内容或草稿一起存下。
-function position(raw) {
+// 内部沿用存档的数字标签，只在交给读者时还原。这样改一行再保存时，
+// 无需让 JSON 的替换函数重新走过另外 95 行的每个字段。
+function position(raw, compact = false) {
     if (!unsigned(raw?.id) || raw.end || !Number.isFinite(raw.y)) return null;
     const spot = { id: raw.id, y: raw.y };
     for (const key of ['swipe', 'stamp', 'mark', 'count', 'branch', 'textHint']) {
@@ -41,9 +42,9 @@ function position(raw) {
         spot[key] = raw[key];
     }
     const block = raw.block;
-    const tag = unsigned(block?.tag) ? tags[block.tag] : block?.tag;
-    if (unsigned(block?.index) && tags.includes(tag) && Number.isFinite(block.y)) {
-        spot.block = { index: block.index, tag, y: block.y };
+    const tag = unsigned(block?.tag) ? block.tag : tags.indexOf(block?.tag);
+    if (unsigned(block?.index) && tag >= 0 && tag < tags.length && Number.isFinite(block.y)) {
+        spot.block = { index: block.index, tag: compact ? tag : tags[tag], y: block.y };
         if (unsigned(block.offset)) spot.block.offset = block.offset;
         if (Number.isFinite(block.line)) spot.block.line = block.line;
         for (const key of ['hint', 'prev', 'next', 'rowHint', 'rowOffset']) {
@@ -75,10 +76,11 @@ function newer(entry, previous) {
     if (!previous) return true;
     if (entry.time !== previous.time) return entry.time > previous.time;
     if (samePosition(entry.spot, previous.spot)) return false;
-    return JSON.stringify(entry.spot) > JSON.stringify(previous.spot);
+    // 旧版用标签名排同毫秒的先后。新旧设备必须作出相同选择。
+    return JSON.stringify(position(entry.spot)) > JSON.stringify(position(previous.spot));
 }
 
-const sameRow = (row, other) => row && other && row.time === other.time && JSON.stringify(row.spot) === JSON.stringify(other.spot);
+const sameRow = (row, other) => row && other && row.time === other.time && samePosition(row.spot, other.spot);
 
 // 老版备选按楼层和序号存储。只有调用方认出同一版本，且重建的旧键与这条记录吻合才可使用。
 function legacyId(records, fallback) {
@@ -106,7 +108,7 @@ function decode(rows) {
     for (const row of rows) {
         if (!Array.isArray(row)) continue;
         const [id, entry] = row;
-        const spot = position(entry?.spot);
+        const spot = position(entry?.spot, true);
         if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id) || !spot) continue;
         if (Number.isSafeInteger(entry.time) && entry.time > 0) records.set(id, { spot, time: entry.time });
     }
@@ -142,7 +144,7 @@ async function download(name, prefix, signal, strict = false) {
     if (file?.format !== FORMAT || name !== prefix + file.device + '.json' || !Array.isArray(file.rows)) return null;
     const records = decode(file.rows);
     // 自动校正只能处理能完整还原的本设备文件。遇到未知字段或坏行，宁可整份跳过。
-    if (strict && encode({ format: FORMAT, device: file.device, rows: [...records] }) !== JSON.stringify(file)) return null;
+    if (strict && JSON.stringify({ format: FORMAT, device: file.device, rows: [...records] }) !== JSON.stringify(file)) return null;
     return records;
 }
 
@@ -420,7 +422,7 @@ export function createSync(settings, signal) {
                 if (derived.has(entry)) marker.push(derived.get(entry));
                 return marker;
             });
-            const data = encode({ device, offset: now() - Date.now(), rows: [...cache], pending: markers });
+            const data = JSON.stringify({ device, offset: now() - Date.now(), rows: [...cache], pending: markers });
             localStorage.setItem(prefix, data);
             serialized = data;
             dirty = false;
@@ -458,7 +460,7 @@ export function createSync(settings, signal) {
     }
 
     async function upload(name, records, active) {
-        const data = btoa(encode({ format: FORMAT, device, rows: [...records] }));
+        const data = btoa(JSON.stringify({ format: FORMAT, device, rows: [...records] }));
         const response = await request('/api/files/upload', active, { name, data }, true);
         if ((await response.json()).path !== filePath(name)) throw new Error('Invalid upload response');
     }
@@ -599,14 +601,14 @@ export function createSync(settings, signal) {
     // 可以继续留在本机，不能因为升级或改名就变成一次新的上传。
     function copyRecord(original, id, source, records, raw = source.spot) {
         if (source.time <= (cache.get(id)?.time ?? 0) || source.time <= (records?.get(id)?.time ?? 0)) return;
-        const spot = position(raw);
+        const spot = position(raw, true);
         if (!spot) return;
         const entry = { spot, time: source.time };
         remember(id, entry);
         pending.delete(id);
         const verified = sameRow(source, records?.get(original));
         if (linked() && (pending.get(original) === source || verified)) {
-            const origin = verified ? [original, hash(encode(source.spot))] : derived.get(source);
+            const origin = verified ? [original, hash(JSON.stringify(source.spot))] : derived.get(source);
             if (origin) derived.set(entry, origin);
             if (verified || calibrated.has(source)) calibrated.add(entry);
             pending.set(id, entry);
@@ -619,7 +621,11 @@ export function createSync(settings, signal) {
     function local(key, fallback = null, records) {
         if (!enabled() || !key) return null;
         reconcile();
-        const id = positionId(key);
+        return lookup(positionId(key), fallback, records);
+    }
+
+    // read 已在网络响应之后核对过同源标签页，同一轮取值无需再读整份本机存档。
+    function lookup(id, fallback, records) {
         let entry = cache.get(id);
         if (!entry && fallback) {
             const original = legacyId(cache, fallback);
@@ -670,14 +676,15 @@ export function createSync(settings, signal) {
         if (!linked() || !key) return local(key, fallback);
         reconcile();
         const active = connection.signal;
-        let id = positionId(key);
-        const before = cache.get(id);
+        const primary = positionId(key);
+        const before = cache.get(primary);
         const previous = fallback && !before ? new Map(cache) : null;
         const view = viewFor(batch);
         const records = await (view?.promise ?? snapshot());
         reconcile();
-        if (view?.superseded) return null;
-        if (active.aborted) return local(key, fallback);
+        if (view?.superseded || !enabled()) return null;
+        if (active.aborted) return lookup(primary, fallback);
+        let id = primary;
         if (previous && !cache.has(id) && !records?.has(id)) id = legacyId(records, fallback) ?? id;
         const entry = records?.get(id);
         // 请求往返期间读者已经翻页，旧响应就不能把新的位置抹掉了。
@@ -688,7 +695,7 @@ export function createSync(settings, signal) {
         }
         // 服务器短暂不可用时浏览器不会发 online。借下一次成功读取补传，不另设轮询。
         if (records && linked() && own && pending.size && !saving && saveTimer == null) void flush();
-        return local(key, fallback, records);
+        return lookup(primary, fallback, records);
     }
 
     // 宿主确认改名后只迁移给定的通用键与备选键。一次核对整批，保留真实阅读时间。
@@ -737,7 +744,7 @@ export function createSync(settings, signal) {
         reconcile();
         if (resetting()) return;
         opening = null;
-        const spot = position(raw);
+        const spot = position(raw, true);
         if (!spot) return;
         const id = positionId(key);
         if (firstView && cache.has(id)) return cache.get(id).time;
@@ -755,7 +762,7 @@ export function createSync(settings, signal) {
     function matchesSource(id, entry, rows) {
         const [key, digest] = derived.get(entry);
         const source = rows.get(key);
-        return source?.time === entry.time && hash(encode(source.spot)) === digest
+        return source?.time === entry.time && hash(JSON.stringify(source.spot)) === digest
             && entry.time > (rows.get(id)?.time ?? 0);
     }
 

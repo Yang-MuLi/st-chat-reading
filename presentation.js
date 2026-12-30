@@ -1,4 +1,4 @@
-import { conversation, crossing } from './anchors.js';
+import { conversation, crossing, messageCrossing } from './anchors.js';
 
 const typography = {
     fontSize: ['st-cr-size', 'px'],
@@ -25,7 +25,6 @@ export function applyTypography(host, profile) {
 function paragraphPicker(chat, nav, settings, reader, signal) {
     const slider = nav.querySelector('[data-paragraph]');
     const output = slider.nextElementSibling;
-    const messages = chat.getElementsByClassName('mes');
     let message, dragging = false;
 
     function label() {
@@ -55,7 +54,7 @@ function paragraphPicker(chat, nav, settings, reader, signal) {
         if (dragging && message?.isConnected) return;
         dragging = false;
         const line = chat.getBoundingClientRect().top + chat.clientTop + settings.gap + 1;
-        message = messages[crossing(messages, line)];
+        message = messageCrossing(chat, line);
         const blocks = message?.querySelector('.mes_text')?.children;
         const count = blocks?.length ?? 0;
         // 越过短消息时保持侧栏高度，避免按钮在指针下换位。
@@ -174,7 +173,9 @@ export function mountPresentation(fragment, settings, device, reader, signal) {
     const expand = fragment.querySelector('#st-chat-reading-expand');
     const buttons = nav.querySelectorAll('button[data-go]');
     const paragraphs = paragraphPicker(chat, nav, settings, reader, signal);
-    let frame, old = {}, mode, immersion;
+    // 只保留实时查询函数。它读取酒馆当前的角色或群聊，不缓存上一个聊天的编号。
+    const chatId = SillyTavern.getContext().getCurrentChatId ?? (() => SillyTavern.getContext().chatId);
+    let frame, old = {}, mode, immersion, lastRatio;
 
     function refreshNav() {
         if (!nav.isConnected) return;
@@ -199,8 +200,11 @@ export function mountPresentation(fragment, settings, device, reader, signal) {
         if (showProgress) {
             const percent = String(Math.round(ratio * 100));
             if (progress.getAttribute('aria-valuenow') !== percent) progress.setAttribute('aria-valuenow', percent);
-            progress.firstElementChild.style.transform = 'scaleX(' + ratio + ')';
-            const hide = !SillyTavern.getContext().chatId || !chat.childElementCount;
+            if (lastRatio !== ratio) {
+                progress.firstElementChild.style.transform = 'scaleX(' + ratio + ')';
+                lastRatio = ratio;
+            }
+            const hide = !chat.childElementCount || !chatId();
             if (progress.hidden !== hide) progress.hidden = hide;
         }
     }

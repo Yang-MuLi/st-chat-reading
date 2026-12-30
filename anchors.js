@@ -104,9 +104,22 @@ function belongs(spot, current) {
     return spot.branch === current.time && (sameSlot || !current.ambiguous);
 }
 
+function replyKey(key, time, token) {
+    return JSON.stringify([key, 'reply', time, token]);
+}
+
+// 只供同一次保存紧接 identify 调用。普通单备选可以省略 branch，但导入异常或
+// 正在删除备选时，正文摘要未必等于版本键。只有本条刚确认的版本相符才复用。
+export function variantKey(key, item, identified) {
+    const cached = identified && versions.get(item);
+    const current = cached && cached.time === identified.stamp && cached.token === (identified.branch ?? identified.textHint)
+        ? cached : reply(item);
+    return replyKey(key, current.time, current.token);
+}
+
 export function versionOf(key, item) {
     const current = reply(item);
-    const versionKey = token => JSON.stringify([key, 'reply', current.time, token]);
+    const versionKey = token => replyKey(key, current.time, token);
     const legacy = saved => {
         if (!belongs(saved, current)) return null;
         return saved.branch == null ? JSON.stringify([key, saved.id, saved.swipe ?? 0]) : versionKey(saved.branch);
@@ -136,9 +149,8 @@ export function renamePairs({ from, to }, messages) {
         };
         const current = reply(item);
         const accept = saved => belongs(saved, current);
-        const key = (owner, token) => JSON.stringify([owner, 'reply', current.time, token]);
         for (const token of new Set([current.token, current.body, current.time])) {
-            pairs.push({ from: key(from, token), to: key(to, token), accept });
+            pairs.push({ from: replyKey(from, current.time, token), to: replyKey(to, current.time, token), accept });
         }
         pairs.push({ from: JSON.stringify([from, id, i]), to: JSON.stringify([to, id, i]), accept });
     }
@@ -258,16 +270,64 @@ export function startOf(message, gap) {
     return message ? { id: idOf(message), y: gap } : null;
 }
 
-// 酒馆的消息从上到下排列，长对话也只需测量少数几个元素。
-export function crossing(nodes, line) {
-    let lo = 0;
-    let hi = nodes.length;
-    while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (nodes[mid].getBoundingClientRect().bottom <= line) lo = mid + 1;
-        else hi = mid;
+// 连续滚动通常还在这一楼或相邻几行。只记上次的序号，不留节点和坐标。
+// 每一边都用本次排版核对。跳转、插删楼层或碰到零高行时，余下范围照常二分。
+const recent = new WeakMap();
+function firstPast(length, line, bottom, list, stride = 1) {
+    let low = 0, high = length, found = length;
+    if (list && length >= 8) {
+        let index = recent.get(list);
+        for (let i = 0; i < 4 && index >= low && index < high; i++) {
+            const edge = bottom(index);
+            if (edge == null) break;
+            if (edge <= line) {
+                low = index + 1;
+                index += stride;
+            } else {
+                found = high = index;
+                index -= i === 0 ? 1 : stride;
+            }
+            // 换行后仍可能是同一行首，先核对前一个字。已经跳出附近几行时直接二分。
+            if (stride > 1 && Math.abs(edge - line) > 100) break;
+        }
     }
-    return lo;
+    // 表格各行之间可能有换行文本，楼层中间也可能夹着面板。
+    // 没有可比较的下沿时，向右找有内容的节点，不能把缺失高度当成 0。
+    while (low < high) {
+        const mid = (low + high) >>> 1;
+        let index = mid;
+        let edge = bottom(index);
+        while (edge == null && ++index < high) edge = bottom(index);
+        if (index === high) high = mid;
+        else if (edge <= line) low = index + 1;
+        else {
+            found = index;
+            high = mid;
+        }
+    }
+    if (list && length >= 8) recent.set(list, found);
+    return found;
+}
+
+// 刚被收起的上一段会报告全零矩形，不能据此认定它已经滚过了上沿。
+function lowerEdge(node) {
+    const rect = node.getBoundingClientRect();
+    return rect.height === 0 && rect.bottom === 0 ? null : rect.bottom;
+}
+
+export function crossing(nodes, line) {
+    return firstPast(nodes.length, line, i => lowerEdge(nodes[i]), nodes);
+}
+
+// 正文内改个类名也会使 getElementsByClassName 重新扫描所有后代。
+// 酒馆的楼层都是聊天区的直接子节点，表内标签和卡片里的同名元素不参与查找。
+export function messageCrossing(chat, line) {
+    const rows = chat.children;
+    const index = firstPast(rows.length, line, i => {
+        const row = rows[i];
+        return row.classList.contains('mes') ? lowerEdge(row) : null;
+    }, rows);
+    return rows[index];
 }
 
 // 同一段在手机上可能有几十行。只定位屏幕上沿那一个字符，避免跨端照搬像素距离。
@@ -289,6 +349,7 @@ let tracker;
 export function releaseMeasurements() {
     tracker?.disconnect();
     measured = new WeakMap();
+    indexes = new WeakMap();
     measuredCount = 0;
 }
 
@@ -308,30 +369,36 @@ function measure(block, large = false) {
     return data;
 }
 
-// 表格、列表和代码块可能有成千个文本节点。首遍建立序号，之后从字符到节点二分、反向直接查。
-function textIndex(node) {
+// 首次读到长表开头时，不必先给表尾几万格也编好号。只遍历到所需节点或字符，
+// 继续下翻从断点补齐，已读部分按字符二分、按节点直接查。编辑会使游标和索引一起失效。
+function textIndex(node, target) {
     if (node.tagName === 'TR' || node.tagName === 'LI' || (!node.firstChild?.nextSibling && node.firstChild?.nodeType === Node.TEXT_NODE)) return;
     const key = measure(node);
     if (!key) return;
-    const index = indexes.get(key);
-    if (index) return index;
-    const data = { starts: new WeakMap(), parts: [] };
-    indexes = new WeakMap([[key, data]]);
-    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
-    let start = 0;
-    while (walker.nextNode()) {
-        const part = walker.currentNode;
+    let data = indexes.get(key);
+    const offset = typeof target === 'number' ? target : Infinity;
+    if (!data) {
+        data = { starts: new WeakMap(), parts: [], end: 0, walker: document.createTreeWalker(node, NodeFilter.SHOW_TEXT) };
+        indexes = new WeakMap([[key, data]]);
+    } else if (data.end > offset || (offset === Infinity && data.starts.has(target))) return data;
+    while (data.walker) {
+        const part = data.walker.nextNode();
+        if (!part) {
+            data.walker = null;
+            break;
+        }
         if (!part.length) continue;
-        data.starts.set(part, start);
-        data.parts.push({ part, start });
-        start += part.length;
+        data.starts.set(part, data.end);
+        data.parts.push({ part, start: data.end });
+        data.end += part.length;
+        if (part === target || data.end > offset) break;
     }
     return data;
 }
 
 function offsetIn(node, part, index) {
     if (node.firstChild === part) return index;
-    const start = textIndex(node)?.starts.get(part);
+    const start = textIndex(node, part)?.starts.get(part);
     if (start != null) return start + index;
     const prefix = document.createRange();
     prefix.setStart(node, 0);
@@ -343,7 +410,7 @@ function partAt(node, offset) {
     if (node.firstChild?.nodeType === Node.TEXT_NODE && offset < node.firstChild.length) {
         return { part: node.firstChild, start: 0 };
     }
-    const lookup = textIndex(node);
+    const lookup = textIndex(node, offset);
     if (lookup) {
         const { parts } = lookup;
         let low = 0, high = parts.length;
@@ -374,35 +441,15 @@ export function visibleLine(node, top) {
         range.setEnd(text, index + 1);
         return range.getBoundingClientRect();
     }
-    // Markdown 的表格、列表和引用会在各行间留下换行文本。零高节点的 bottom
-    // 可能是 0，直接比较会破坏二分的顺序。向右找实际占行的节点，再缩小搜索区间。
-    function first(length, bottom) {
-        let low = 0;
-        let high = length;
-        let found = length;
-        while (low < high) {
-            const mid = (low + high) >>> 1;
-            let index = mid;
-            let edge = bottom(index);
-            while (edge == null && ++index < high) edge = bottom(index);
-            if (index === high) high = mid;
-            else if (edge <= top + 5) low = index + 1;
-            else {
-                found = index;
-                high = mid;
-            }
-        }
-        return found;
-    }
     function findLine(text) {
         while (text?.firstChild) {
             // 表格首列可能只有居中的短编号，真正贴着上沿的是另一格里的长正文。
             if (text.tagName === 'TABLE' && text.rows?.length) {
                 const rows = text.rows;
-                text = rows[first(rows.length, i => {
+                text = rows[firstPast(rows.length, top + 5, i => {
                     const box = rows[i].getBoundingClientRect();
                     return box.height ? box.bottom : null;
-                })];
+                }, rows)];
                 continue;
             }
             if (text.tagName === 'TR') {
@@ -416,16 +463,18 @@ export function visibleLine(node, top) {
                 return nearest;
             }
             const children = text.childNodes;
-            const index = children.length === 1 ? 0 : first(children.length, i => {
+            const index = children.length === 1 ? 0 : firstPast(children.length, top + 5, i => {
                 const child = children[i];
                 const box = child.nodeType === Node.TEXT_NODE
                     ? child.length && at(child, child.length - 1) : child.getBoundingClientRect?.();
                 return box?.height ? box.bottom : null;
-            });
+            }, children);
             text = children[index];
         }
         if (text?.nodeType !== Node.TEXT_NODE) return null;
-        const index = first(text.length, i => at(text, i).bottom);
+        // 静默重载的临时画面不能点选文字。长段通常只移动了一两行，
+        // 从上次的字符附近按 32 字探测，缩小范围后仍逐字二分到同一行首。
+        const index = firstPast(text.length, top + 5, i => at(text, i).bottom, text.length >= 256 && text, 32);
         if (index === text.length) return null;
         const line = at(text, index);
         return line.height && Math.abs(line.top - top) <= 50 ? { node: range.cloneRange(), y: line.top - top } : null;
@@ -513,7 +562,7 @@ function uniqueRow(node, rows, hint) {
 
 // 记段落内容的数字摘要。编辑或表格回填在上面插入段落后，旧序号可能已指向另一个段落。
 export function blockHint(node, nearby = false) {
-    let data = measured.has(node) && measure(node);
+    let data = (nearby || measured.has(node)) && measure(node);
     if (data?.hint != null) return data.hint;
     const text = node.textContent ?? '';
     // 长段以加粗、链接等行内标签开头时，首个子节点看不出全文长度。
@@ -531,7 +580,6 @@ function measureAround(blocks, index) {
 }
 
 export function blockKey(blocks, index) {
-    measureAround(blocks, index);
     return {
         hint: blockHint(blocks[index], true),
         ...(blocks[index - 1] && { prev: blockHint(blocks[index - 1], true) }),
@@ -588,8 +636,7 @@ export function resolveBlock(blocks, block) {
 
 export function capture(chat) {
     const top = origin(chat);
-    const messages = chat.getElementsByClassName('mes');
-    const message = messages[crossing(messages, top + 1)] ?? latest(chat);
+    const message = messageCrossing(chat, top + 1) ?? latest(chat);
     if (!message || message.parentElement !== chat) return null;
     const spot = startOf(message, message.getBoundingClientRect().top - top);
     const blocks = message.querySelector('.mes_text')?.children;
@@ -671,11 +718,12 @@ export function createTail(chat) {
     return { fit, trim, clear: () => set(0) };
 }
 
-function destination(chat, spot, tail, step = 0) {
+function destination(chat, spot, tail, step = 0, known) {
     const end = Math.max(0, chat.scrollHeight - chat.clientHeight);
     let target = end;
     if (!spot.end) {
-        const message = messageAt(chat, spot.id);
+        const message = known?.parentElement === chat && known.classList.contains('mes')
+            && known.getAttribute('mesid') === String(spot.id) ? known : messageAt(chat, spot.id);
         if (!message?.getClientRects().length) {
             tail?.clear();
             return null;
@@ -699,8 +747,8 @@ function destination(chat, spot, tail, step = 0) {
     return Math.abs(target - chat.scrollTop) > 1 ? target : null;
 }
 
-export function canMove(chat, spot) {
-    return destination(chat, spot) != null;
+export function canMove(chat, spot, known) {
+    return destination(chat, spot, null, 0, known) != null;
 }
 
 export function scrollToSpot(chat, spot, smooth = false, tail, step) {
@@ -713,30 +761,31 @@ export function scrollToSpot(chat, spot, smooth = false, tail, step) {
 
 // “轮”从用户消息算起，只在已经显示的范围内导航，不自动展开几百条历史。
 export function nearbyTurns(chat, gap) {
-    // 固定导航每次滚动都要找上一轮和下一轮。只在聊天区的直接子节点里
-    // 二分，每次从中点向右找一条用户消息，略过角色回复和插入的面板。
-    const rows = chat.children;
-    const user = row => row.classList.contains('mes') && row.getAttribute('is_user') === 'true';
     const line = origin(chat) + gap;
-    let previous, next;
-    let lo = 0;
-    let hi = rows.length;
-    while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        let i = mid;
-        while (i < hi && !user(rows[i])) i++;
-        if (i < hi && rows[i].getBoundingClientRect().top < line - 2) {
-            previous = rows[i];
-            lo = i + 1;
-        } else {
-            if (i < hi) next = rows[i];
-            hi = mid;
+    const user = row => row.classList.contains('mes') && row.getAttribute('is_user') === 'true';
+    function find(rows, filtered) {
+        let lo = 0, hi = rows.length, next = hi;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            let i = mid;
+            while (!filtered && i < hi && !user(rows[i])) {
+                if (++i - mid >= 32) return;
+            }
+            if (i < hi && rows[i].getBoundingClientRect().top < line - 2) lo = i + 1;
+            else {
+                if (i < hi) next = i;
+                hi = mid;
+            }
         }
+        if (next < rows.length && rows[next].getBoundingClientRect().top <= line + 2) {
+            const start = ++next;
+            while (!filtered && next < rows.length && !user(rows[next])) {
+                if (++next - start >= 32) return;
+            }
+        }
+        return { previous: startOf(rows[lo - 1], gap), next: startOf(rows[next], gap) };
     }
-    if (next && next.getBoundingClientRect().top <= line + 2) {
-        do {
-            next = next.nextElementSibling;
-        } while (next && !user(next));
-    }
-    return { previous: startOf(previous, gap), next: startOf(next, gap) };
+    // 群聊可能连续几千条都是角色发言。遇到这种长空档才请浏览器一次筛出用户楼层，
+    // 不在每帧逐条读属性，也不必长期监听整段聊天的属性变化。
+    return find(chat.children, false) ?? find(chat.querySelectorAll(':scope > .mes[is_user="true"]'), true);
 }

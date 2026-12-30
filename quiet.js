@@ -1,10 +1,11 @@
-import { blockKey, conversation, crossing, identify, lineDelta, linePosition, matchSpot, messageAt, resolveBlock, visibleLine } from './anchors.js';
+import { blockKey, conversation, crossing, identify, latest, lineDelta, linePosition, matchSpot, messageAt, resolveBlock, visibleLine } from './anchors.js';
 
 const MAX_WAIT = 6000;
 const BATCH = 48;
 const LOCAL_STYLES = /\/(?:style|st-tailwind|toggle-dependent|mobile-styles|user|fontawesome\.min|solid\.min|bright\.min|guards)\.css$/;
 const TEXT_TAGS = /^(?:div|span|p|br|hr|a|i|b|em|strong|u|s|small|q|sub|sup|code|pre|blockquote|h[1-6]|ol|ul|li|dl|dt|dd|table|thead|tbody|tfoot|tr|td|th|caption|details|summary|mark|ruby|rt|rp|del|ins|kbd|wbr|section|article|figure|figcaption|font)$/;
 const DISPLAY_ATTRS = /^(?:class|id|hidden|open|dir|lang|start|colspan|rowspan|is_user|is_system|ch_name|bookmark_link|data-has-content|data-state|data-media-display|data-reasoning-state)$/;
+const DISPLAY_STYLES = ['display', 'visibility', 'opacity', 'color', 'width', 'height', 'maxWidth', 'maxHeight'];
 
 // 表格会在整个 document 里找 .last_mes 和表格 ID。影子树保留原生滚动，
 // 又让任何查询真实消息的扩展都看不见旧楼层。只复用已加载的样式规则。
@@ -61,7 +62,19 @@ function watchMedia(chat) {
         else if (node.firstElementChild) for (const child of node.querySelectorAll(selector)) resize.observe(child);
     }
     const added = new MutationObserver(records => {
-        for (const record of records) for (const node of record.addedNodes) inspect(node);
+        // 整页装回时只查一次媒体，避免在几千条楼层上分别创建空的 NodeList。
+        // 流式替换正文或仅展开少量历史时，仍然只检查新插入的那一小段。
+        const count = chat.childElementCount;
+        if (count >= BATCH) {
+            let rows = 0;
+            for (const record of records) {
+                if (record.target === chat) rows += record.addedNodes.length;
+                if (rows * 2 >= count) return inspect(chat);
+            }
+        }
+        for (const { addedNodes } of records) {
+            for (let i = 0; i < addedNodes.length; i++) inspect(addedNodes[i]);
+        }
     });
     added.observe(chat, { childList: true, subtree: true });
     inspect(chat);
@@ -204,7 +217,7 @@ function holdImage(image, box, held, intrinsic) {
     }
 }
 
-function makeView(chat, rows, sheet, spot, selection, barStyle, progress, boxes, items, carried, oldCount) {
+function makeView(chat, rows, { sheet, spot, selection, barStyle, progress, boxes, items, carried, oldCount, table }) {
     const host = document.createElement('div');
     host.dataset.stcrQuiet = '';
     host.inert = true;
@@ -251,6 +264,8 @@ function makeView(chat, rows, sheet, spot, selection, barStyle, progress, boxes,
             return;
         }
         if (!(source instanceof HTMLElement)) return;
+        // 上一轮的真实表格还没回来。只接手我们自己留的那一个占位，仍按白名单复制。
+        if (source === table?.gap) return copy(table.prior, parent);
         const image = source instanceof HTMLImageElement;
         const tag = source.localName === 'tablestatus' ? 'span' : source.localName;
         if (!image && !TEXT_TAGS.test(tag) && !source.matches('button.st-cr-new-swipe')) {
@@ -270,18 +285,29 @@ function makeView(chat, rows, sheet, spot, selection, barStyle, progress, boxes,
             const text = source.closest('.mes_text');
             if (text) expanded.add(text);
         }
-        for (const { name, value } of source.attributes) {
-            if (DISPLAY_ATTRS.test(name)) element.setAttribute(name, value);
-        }
-        if (source.hasAttribute('style')) {
-            for (const property of ['display', 'visibility', 'opacity', 'color', 'width', 'height', 'maxWidth', 'maxHeight']) {
-                if (source.style[property]) element.style[property] = source.style[property];
+        if (source.hasAttributes()) {
+            const attrs = source.attributes;
+            for (let i = 0; i < attrs.length; i++) {
+                const attr = attrs[i];
+                if (DISPLAY_ATTRS.test(attr.name)) element.setAttribute(attr.name, attr.value);
             }
+            if (source.hasAttribute('style')) {
+                for (const property of DISPLAY_STYLES) {
+                    if (source.style[property]) element.style[property] = source.style[property];
+                }
+            }
+            if (barStyle && source.classList.contains('table-preview-bar')) Object.assign(element.style, barStyle);
         }
-        if (barStyle && source.classList.contains('table-preview-bar')) Object.assign(element.style, barStyle);
         parent.append(element);
         if (!image) {
-            for (const child of source.childNodes) copy(child, element);
+            // 静态画面不能展开折叠栏。只在默认结构、没有选区时跳过隐藏表体，
+            // 留下标题和外壳。展开的表、自定义模板和正文仍逐节点过滤。
+            if (!selection && source.localName === 'tablestatus' && source.id === 'table_push_to_chat_sheets'
+                && source.matches('#tableStatusContainer > .table-preview-bar > details:not([open]) > tablestatus')) return;
+            // 单元格和大多数段落只有一个文本节点。选区跨标签时仍按原边界走。
+            const head = source.firstChild;
+            if (!range && head?.nodeType === Node.TEXT_NODE && !head.nextSibling) element.textContent = head.data;
+            else for (let child = head; child; child = child.nextSibling) copy(child, element);
         } else {
             // 先用原图的固有尺寸做布局。未分配绘制预算的图片也保留原来的高度。
             const previous = carried?.get(source);
@@ -397,7 +423,7 @@ function makeView(chat, rows, sheet, spot, selection, barStyle, progress, boxes,
     function reopen() {
         for (const text of expanded) {
             const message = text.closest('.mes[mesid]');
-            if (!message || !rows.includes(message)) continue;
+            if (!message || !rows.includes(message, first)) continue;
             const next = messageAt(chat, Number(message.getAttribute('mesid')));
             if (!next || ['ch_name', 'is_user', 'is_system'].some(key => next.getAttribute(key) !== message.getAttribute(key))) continue;
             const blocks = next.querySelectorAll('.mes_text details');
@@ -458,10 +484,10 @@ function makeView(chat, rows, sheet, spot, selection, barStyle, progress, boxes,
 
 // 表格扩展在 CHAT_CHANGED 之后异步补上折叠栏。它回来前沿用同样高度，
 // 否则原生 scrollTop 会被缩短的末页截去一行。影子树里只放已过滤的静态副本。
-function bridgeTable(chat, host, sheet, onDone) {
+function bridgeTable(chat, host, sheet, onDone, until = performance.now() + 350) {
     const prior = host.shadowRoot.querySelector('#tableStatusContainer');
-    if (!prior || chat.querySelector('#tableStatusContainer')) return;
-    const target = prior.closest('.mes_text') ? chat.querySelector(':scope > .last_mes .mes_text') : chat;
+    if (!prior || until <= performance.now() || chat.querySelector('#tableStatusContainer')) return;
+    const target = prior.closest('.mes_text') ? latest(chat)?.querySelector('.mes_text') : chat;
     const rect = prior.getBoundingClientRect();
     if (!target || rect.top > chat.getBoundingClientRect().bottom + 1 || !rect.height) return;
     const gap = document.createElement('div');
@@ -474,17 +500,19 @@ function bridgeTable(chat, host, sheet, onDone) {
     preview.append(prior);
     target.append(gap);
     const observer = new MutationObserver(() => {
-        if (!gap.isConnected || target.querySelector('#tableStatusContainer')) remove();
+        if (!chat.contains(gap) || chat.querySelector('#tableStatusContainer')) remove();
     });
-    const timer = setTimeout(remove, 350);
-    observer.observe(target, { childList: true });
-    function remove() {
+    const timer = setTimeout(() => remove(true), Math.max(0, until - performance.now()));
+    // 真实表格可以从聊天底部切到末条正文，反向切换也要同时撤掉旧栏。
+    observer.observe(chat, { childList: true, subtree: true });
+    function remove(expired = false) {
         clearTimeout(timer);
         observer.disconnect();
+        const shrinks = expired && chat.contains(gap) && !chat.querySelector('#tableStatusContainer');
         gap.remove();
-        onDone();
+        onDone(shrinks);
     }
-    return remove;
+    return { remove, gap, prior, until };
 }
 
 function endpoint(chat, node, offset) {
@@ -520,8 +548,8 @@ function restoreSelection(chat, selectionMark) {
  * @param {AbortSignal} signal 扩展生命周期
  */
 export function createQuiet(chat, settings, signal) {
-    let core, user, key, sheet, pending, selection, spot, clearBar, barStyle;
-    let motion, media, movedSpot;
+    let core, user, key, sheet, pending, selection, spot, bridge, barStyle;
+    let motion, media, movedSpot, tableExpired;
     const measured = new WeakSet();
     const items = new WeakMap();
     const heldImages = new Map();
@@ -541,9 +569,12 @@ export function createQuiet(chat, settings, signal) {
         return name && JSON.stringify([user.accountsEnabled, user.getCurrentUserHandle(), name]);
     }
 
+    function sameChat() {
+        return !signal.aborted && settings.silent && key && chat.isConnected && !core.chatLoadFailed && key === session();
+    }
+
     function reloading() {
-        return !signal.aborted && settings.silent && key && chat.isConnected
-            && core?.reloadChatMutex?.isBusy === true && !core.chatLoadFailed && key === session();
+        return core?.reloadChatMutex?.isBusy === true && sameChat();
     }
 
     const valid = () => !document.hidden && reloading();
@@ -563,8 +594,7 @@ export function createQuiet(chat, settings, signal) {
     function stop() {
         finish();
         for (const clear of heldImages.values()) clear();
-        clearBar?.();
-        clearBar = null;
+        bridge?.remove();
         if (!settings.silent || signal.aborted) {
             media?.stop();
             media = null;
@@ -634,6 +664,12 @@ export function createQuiet(chat, settings, signal) {
         pending.frame = requestAnimationFrame(check);
     }
 
+    function endBridge(shrinks) {
+        bridge = null;
+        // 超时撤栏会立即截短末页。只在原聊天仍在前台时请阅读器核对这一行。
+        if (shrinks && !pending && !document.hidden && !core.isChatLoading && !core.reloadChatMutex.isBusy && sameChat()) tableExpired?.();
+    }
+
     function reveal() {
         if (!pending?.host) return;
         realign();
@@ -641,8 +677,8 @@ export function createQuiet(chat, settings, signal) {
         const target = pending.moved ? pending.capture() : null;
         pending.reopen();
         pending.reserveImages(heldImages);
-        clearBar?.();
-        clearBar = bridgeTable(chat, pending.host, sheet, () => { clearBar = null; });
+        bridge?.remove();
+        bridge = bridgeTable(chat, pending.host, sheet, endBridge, pending.barUntil);
         pending.host.remove();
         pending.host = null;
         return target;
@@ -650,7 +686,8 @@ export function createQuiet(chat, settings, signal) {
 
     // 酒馆先清空 chat 数组，再移除消息节点。等屏幕清空才取消息就晚了。
     function rememberRows(nodes, messages) {
-        for (const row of nodes) {
+        for (let i = 0; i < nodes.length; i++) {
+            const row = nodes[i];
             if (!row.matches?.('.mes[mesid]')) continue;
             const item = messages[Number(row.getAttribute('mesid'))];
             if (item) items.set(row, item);
@@ -691,16 +728,32 @@ export function createQuiet(chat, settings, signal) {
             return;
         }
         if (chat.childElementCount) return watchLayout();
-        if (!core?.isChatLoading || !valid() || !chat.clientHeight) return;
-        const rows = records.flatMap(record => Array.from(record.removedNodes))
-            .filter(row => row.matches?.('.mes[mesid], #show_more_messages, #tableStatusContainer'));
+        if (!core?.isChatLoading || !valid() || !chat.clientHeight) return bridge?.remove();
+        const rows = [];
+        for (const { removedNodes } of records) {
+            for (let i = 0; i < removedNodes.length; i++) {
+                const row = removedNodes[i];
+                if (row === bridge?.gap || row.matches?.('.mes[mesid], #show_more_messages, #tableStatusContainer')) rows.push(row);
+            }
+        }
         const last = rows.findLast(row => row.matches('.mes.last_mes'));
-        if (!last) return;
+        if (!last) return bridge?.remove();
         try {
+            // 连续重载不延长等待期限。同一批变更中若真实表格已经回来，以它为准。
+            if (bridge && (bridge.until <= performance.now() || bridge.gap.isConnected
+                || rows.some(row => row.id === 'tableStatusContainer') || last.querySelector('#tableStatusContainer'))) {
+                const index = rows.indexOf(bridge.gap);
+                if (index >= 0) rows.splice(index, 1);
+                bridge.remove();
+            }
             sheet ??= viewStyles();
             const oldCount = Number(last.getAttribute('mesid')) + 1;
-            const view = makeView(chat, rows, sheet, spot, selection, barStyle, spot?.end ? 1 : progress, media?.boxes, items, carried, oldCount);
-            pending = { ...view, selection, moved: 0, glideUntil: 0, timer: setTimeout(stop, MAX_WAIT) };
+            const view = makeView(chat, rows, {
+                sheet, spot, selection, barStyle, progress: spot?.end ? 1 : progress,
+                boxes: media?.boxes, items, carried, oldCount, table: bridge,
+            });
+            pending = { ...view, selection, barUntil: bridge?.until, moved: 0, glideUntil: 0, timer: setTimeout(stop, MAX_WAIT) };
+            bridge?.remove();
             chat.append(view.host);
             chat.scrollTo({ top: view.align(top), behavior: 'instant' });
             view.paint();
@@ -795,6 +848,7 @@ export function createQuiet(chat, settings, signal) {
     });
     signal.addEventListener('abort', () => {
         observer.disconnect();
+        tableExpired = motion = null;
         stop();
     }, { once: true });
 
@@ -811,5 +865,5 @@ export function createQuiet(chat, settings, signal) {
     }
 
     return { opened, reloading, refresh, realign, follow, active: () => Boolean(pending), delta: () => delta, takeSpot, takeGlide, earlier: () => pending?.earlier() ?? 0,
-        track, motion: read => { motion = read; }, stop };
+        track, motion: read => { motion = read; }, onTableExpire: callback => { tableExpired = callback; }, stop };
 }
