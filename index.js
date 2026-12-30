@@ -1,3 +1,4 @@
+import { releaseMeasurements } from './anchors.js';
 import { createQuiet } from './quiet.js';
 import { createSync, cleanSync } from './sync.js';
 import { guardSwipes } from './guards.js';
@@ -101,6 +102,7 @@ export async function activate() {
 
     signal.addEventListener('abort', () => {
         generation.cancel();
+        releaseMeasurements();
         eventSource.removeListener(events.CHAT_CHANGED, afterChange);
         for (const [type, callback] of listeners) eventSource.removeListener(type, callback);
     }, { once: true });

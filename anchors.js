@@ -77,7 +77,7 @@ function reply(item) {
     const body = copies === 1 ? full : fingerprint(JSON.stringify([full, copies, rank]));
     const result = {
         text, list, size: list?.length, info: item.swipe_info, index,
-        time, summary, stable, ambiguous, body, token: stable ? time : body,
+        time, summary, full, stable, ambiguous, body, token: stable ? time : body,
     };
     versions.set(item, result);
     return result;
@@ -140,7 +140,7 @@ export function renamePairs({ from, to }, messages) {
 export function identify(spot, messages, item = messages[spot?.id]) {
     if (!item || !spot) return null;
     const current = reply(item);
-    const result = { ...spot, stamp: current.time, mark: current.summary, swipe: current.index };
+    const result = { ...spot, stamp: current.time, mark: current.summary, swipe: current.index, textHint: current.full };
     if (item.swipes?.length > 1 || current.stable) result.branch = current.token;
     else delete result.branch;
     return result;
@@ -148,7 +148,7 @@ export function identify(spot, messages, item = messages[spot?.id]) {
 
 // 部分导入聊天整篇共用一个时间。只有同一页重载才有修改前的原文可比对，
 // 允许中间补删段落或图片地址变化，不把旧文字或额外摘要存进记录。
-function continuousText(before, after) {
+function continuousText(before, after, messages) {
     const a = before?.mes, b = after.mes;
     if (!a || !b || before.name !== after.name || before.is_system !== after.is_system) return false;
     const size = Math.min(a.length, b.length);
@@ -156,11 +156,34 @@ function continuousText(before, after) {
     let start = 0, end = 0;
     while (start < size && a[start] === b[start]) start++;
     while (end < size - start && a[a.length - end - 1] === b[b.length - end - 1]) end++;
-    return start + end >= Math.max(32, size / 2);
+    if (start + end >= Math.max(32, size / 2)) return true;
+
+    // 前面插段、末尾续写，首尾同时变化。只在原楼层、同一备选且旧原文还在时，
+    // 尝试找一段独有的正文。整段必须连续，公用的模板、重复句和短片段不能认领。
+    if (size < 96 || Math.max(a.length, b.length) > size * 2
+        || (before.swipe_id ?? 0) !== (after.swipe_id ?? 0)) return false;
+    // 删掉正在读的楼层后，下一条可能也用了相同的清单模板。原文两端的
+    // 身份线索必须仍在（前后加字不影响），不能只因为中段很长就认作同一条。
+    const edge = Math.min(48, Math.floor(size / 6));
+    if (start < edge && !b.includes(a.slice(0, edge))) return false;
+    if (end < edge && !b.includes(a.slice(-edge))) return false;
+    const middle = Math.floor((start + a.length - end) / 2);
+    const radius = Math.min(96, Math.floor((a.length - start - end) / 3));
+    const sample = a.slice(middle - radius, middle + radius);
+    const at = b.indexOf(sample);
+    if (at < start || at + sample.length > b.length - end
+        || b.indexOf(sample, at + 1) !== -1 || a.indexOf(sample) !== a.lastIndexOf(sample)) return false;
+    let left = middle - radius, right = middle + radius;
+    const shift = at - left;
+    while (left > start && left + shift > start && a[left - 1] === b[left + shift - 1]) left--;
+    while (right < a.length - end && right + shift < b.length - end && a[right] === b[right + shift]) right++;
+    if (start + end + right - left < size * 0.75) return false;
+    return !messages.some(item => item && item !== after && item.send_date === after.send_date
+        && item.is_user === after.is_user && item.name === after.name && item.mes?.includes(sample));
 }
 
 /** 跨端、重开和切换分支时，不把原版本的位置套在另一篇回复上。 */
-export function matchSpot(spot, messages, prior = null) {
+export function matchSpot(spot, messages, prior = null, previousCount = spot?.count) {
     if (!spot) return null;
     let edited;
     function inspect(id) {
@@ -169,12 +192,15 @@ export function matchSpot(spot, messages, prior = null) {
         const current = reply(item);
         const match = belongs(spot, current);
         const resolved = { ...spot, id, swipe: current.index };
-        if (match && current.summary === spot.mark) return resolved;
+        // 同一个模板只改了中间几个字，首尾和字数仍相同。旧记录保留原来的校验，
+        // 新记录复用备选识别时已算好的全文摘要，不必每次滚动重读长文。
+        if (match && current.summary === spot.mark && (spot.textHint == null || current.full === spot.textHint)
+            && (prior?.mes == null || prior.mes === item.mes)) return resolved;
         // 导入记录可能让多条消息共用毫秒时间。不要把恰巧占据旧编号的另一条当成编辑版。
         const ordinary = spot.branch == null && !(item.swipes?.length > 1)
             && current.index === (spot.swipe ?? 0) && (id === spot.id || (item.send_date
-                && !current.index && Number.isInteger(spot.count) && spot.count !== messages.length));
-        if (match || ordinary) edited ??= { item, resolved };
+                && !current.index && Number.isInteger(previousCount) && previousCount !== messages.length));
+        if ((match && current.stable) || ordinary) edited ??= { item, resolved };
         return null;
     }
     // 楼层被删或插入后，先找原文。即使旧编号已经越界，也不应直接丢弃。
@@ -183,10 +209,26 @@ export function matchSpot(spot, messages, prior = null) {
         if (exact) return exact;
     }
     if (!edited) return null;
-    if (prior && edited.resolved.id === spot.id && continuousText(prior, edited.item)) return edited.resolved;
-    if (messages.some((m, i) => i !== edited.resolved.id
-        && m && m.send_date === edited.item.send_date && stamp(m) === spot.stamp)) return null;
-    return edited.resolved;
+    const { item, resolved } = edited;
+    if (resolved.id !== spot.id) {
+        // 仅切换备选时，旧版的发送时间可能恰好出现在更早的楼层。原文已经查完，
+        // 未发生增删、又没有独立生成标识时，不把另一楼的不同正文当成编辑。
+        if (item.extra?.gen_id == null && (previousCount == null || previousCount === messages.length)) return null;
+        const source = messages[spot.id];
+        const index = spot.swipe ?? 0;
+        if (source?.swipe_id !== index && source?.swipes?.[index] != null
+            && mark(String(source.swipes[index])) === spot.mark
+            && stamp({ ...source, ...source.swipe_info?.[index] }) === spot.stamp) return null;
+    } else if (previousCount > messages.length && item.extra?.gen_id == null) {
+        // 两条同时间的消息删到只剩一条，遍历新聊天已经看不到时间冲突。
+        // 原文、楼数都变了，不能只靠占据旧序号来接手被删消息的进度。
+        return null;
+    } else if (prior && continuousText(prior, item, messages)) {
+        return resolved;
+    }
+    if (messages.some((m, i) => i !== resolved.id
+        && m && m.send_date === item.send_date && stamp(m) === spot.stamp)) return null;
+    return resolved;
 }
 
 export function messageAt(chat, id) {
@@ -218,40 +260,245 @@ function character(rect, node, offset) {
     return box.height ? box.top - rect : null;
 }
 
-function lineAnchor(block, top, rect) {
-    if (rect.top >= top - 2 || rect.height < 32 || !block.firstChild) return;
-    const x = Math.min(rect.right - 1, rect.left + 4);
-    const y = Math.min(rect.bottom - 1, top + 5);
-    const caret = document.caretPositionFromPoint?.(x, y) ?? document.caretRangeFromPoint?.(x, y);
-    const node = caret?.offsetNode ?? caret?.startContainer;
-    if (node?.nodeType !== Node.TEXT_NODE || !block.contains(node) || !node.length) return;
-    const index = Math.min(node.length - 1, caret.offset ?? caret.startOffset);
-    const line = character(top, node, index);
-    if (line == null || Math.abs(line) > 50) return;
-    const prefix = document.createRange();
-    prefix.setStart(block, 0);
-    prefix.setEnd(node, index);
-    return { offset: prefix.toString().length, line };
+// 只为当前块保留一份文本索引。相邻两块也可能是长表，只保留它们的摘要。
+// 只缓存字符序号，绝不复用坐标。
+// takeRecords 兼顾同一任务内刚写完 DOM 就要定位的情况，切换或停用会解除观察。
+let measured = new WeakMap();
+let indexes = new WeakMap();
+let measuredCount = 0;
+let tracker;
+export function releaseMeasurements() {
+    tracker?.disconnect();
+    measured = new WeakMap();
+    measuredCount = 0;
 }
 
-export function lineDelta(node, block, top) {
-    if (!Number.isInteger(block.offset) || !Number.isFinite(block.line)) return null;
+function measure(block) {
+    if (typeof MutationObserver === 'undefined' || block?.nodeType !== 1) return;
+    const current = measured.get(block);
+    if (current && !tracker.takeRecords().length) return current;
+    if (!current && block.tagName !== 'TABLE' && block.tagName !== 'PRE' && block.tagName !== 'BLOCKQUOTE'
+        && block.childElementCount < 12
+        && !(block.firstChild?.length >= 512)) return;
+    if (current || measuredCount >= 3) releaseMeasurements();
+    tracker ??= new MutationObserver(releaseMeasurements);
+    tracker.observe(block, { childList: true, characterData: true, subtree: true });
+    measuredCount++;
+    const data = {};
+    measured.set(block, data);
+    return data;
+}
+
+// 表格、列表和代码块可能有成千个文本节点。首遍建立序号，之后从字符到节点二分、反向直接查。
+function textIndex(node) {
+    if (node.tagName === 'TR' || node.tagName === 'LI' || (!node.firstChild?.nextSibling && node.firstChild?.nodeType === Node.TEXT_NODE)) return;
+    const key = measure(node);
+    if (!key) return;
+    const index = indexes.get(key);
+    if (index) return index;
+    const data = { starts: new WeakMap(), parts: [] };
+    indexes = new WeakMap([[key, data]]);
     const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
-    let left = block.offset;
+    let start = 0;
     while (walker.nextNode()) {
         const part = walker.currentNode;
-        if (left < part.length) {
-            const y = character(top, part, left);
-            return y == null ? null : y - block.line;
+        if (!part.length) continue;
+        data.starts.set(part, start);
+        data.parts.push({ part, start });
+        start += part.length;
+    }
+    return data;
+}
+
+function offsetIn(node, part, index) {
+    if (node.firstChild === part) return index;
+    const start = textIndex(node)?.starts.get(part);
+    if (start != null) return start + index;
+    const prefix = document.createRange();
+    prefix.setStart(node, 0);
+    prefix.setEnd(part, index);
+    return prefix.toString().length;
+}
+
+function partAt(node, offset) {
+    if (node.firstChild?.nodeType === Node.TEXT_NODE && offset < node.firstChild.length) {
+        return { part: node.firstChild, start: 0 };
+    }
+    const lookup = textIndex(node);
+    if (lookup) {
+        const { parts } = lookup;
+        let low = 0, high = parts.length;
+        while (low < high) {
+            const mid = (low + high) >>> 1;
+            if (parts[mid].start <= offset) low = mid + 1;
+            else high = mid;
         }
-        left -= part.length;
+        const found = parts[low - 1];
+        return found && offset < found.start + found.part.length ? found : null;
+    }
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    let start = 0;
+    while (walker.nextNode()) {
+        const part = walker.currentNode;
+        if (offset < start + part.length) return { part, start };
+        start += part.length;
     }
     return null;
 }
 
+// 临时画面不可点击。正常表格的首列又常常只有垂直居中的编号。
+// 两边都先二分定位行，再选真正贴近上沿的文字，避免跨端照搬整张表的高度。
+export function visibleLine(node, top) {
+    const range = document.createRange();
+    function at(text, index) {
+        range.setStart(text, index);
+        range.setEnd(text, index + 1);
+        return range.getBoundingClientRect();
+    }
+    // Markdown 的表格、列表和引用会在各行间留下换行文本。零高节点的 bottom
+    // 可能是 0，直接比较会破坏二分的顺序。向右找实际占行的节点，再缩小搜索区间。
+    function first(length, bottom) {
+        let low = 0;
+        let high = length;
+        let found = length;
+        while (low < high) {
+            const mid = (low + high) >>> 1;
+            let index = mid;
+            let edge = bottom(index);
+            while (edge == null && ++index < high) edge = bottom(index);
+            if (index === high) high = mid;
+            else if (edge <= top + 5) low = index + 1;
+            else {
+                found = index;
+                high = mid;
+            }
+        }
+        return found;
+    }
+    function findLine(text) {
+        while (text?.firstChild) {
+            // 表格首列可能只有居中的短编号，真正贴着上沿的是另一格里的长正文。
+            if (text.tagName === 'TABLE' && text.rows?.length) {
+                const rows = text.rows;
+                text = rows[first(rows.length, i => {
+                    const box = rows[i].getBoundingClientRect();
+                    return box.height ? box.bottom : null;
+                })];
+                continue;
+            }
+            if (text.tagName === 'TR') {
+                let nearest = null;
+                for (const cell of text.cells) {
+                    const result = findLine(cell);
+                    if (!result) continue;
+                    if (result.y <= 5) return result;
+                    if (!nearest || result.y < nearest.y) nearest = result;
+                }
+                return nearest;
+            }
+            const children = text.childNodes;
+            const index = children.length === 1 ? 0 : first(children.length, i => {
+                const child = children[i];
+                const box = child.nodeType === Node.TEXT_NODE
+                    ? child.length && at(child, child.length - 1) : child.getBoundingClientRect?.();
+                return box?.height ? box.bottom : null;
+            });
+            text = children[index];
+        }
+        if (text?.nodeType !== Node.TEXT_NODE) return null;
+        const index = first(text.length, i => at(text, i).bottom);
+        if (index === text.length) return null;
+        const line = at(text, index);
+        return line.height && Math.abs(line.top - top) <= 50 ? { node: range.cloneRange(), y: line.top - top } : null;
+    }
+    return findLine(node);
+}
+
+function rowsOf(block) {
+    if (block.tagName === 'TABLE') return block.rows;
+    if (block.tagName === 'UL' || block.tagName === 'OL') return block.children;
+}
+
+// 保留旧版可读的全文 offset。另记所在行的数字摘要和行内偏移，表格或列表前插行时才用。
+export function linePosition(block, part, index, line) {
+    const result = { offset: offsetIn(block, part, index), line };
+    const rows = rowsOf(block);
+    if (rows?.length > 1) {
+        const row = part.parentElement.closest(block.tagName === 'TABLE' ? 'tr' : 'li');
+        if (row && (row.parentElement === block || row.parentElement?.parentElement === block)) {
+            result.rowHint = blockHint(row);
+            result.rowOffset = offsetIn(row, part, index);
+        }
+    }
+    return result;
+}
+
+function lineAnchor(block, top, rect) {
+    if (rect.top >= top - 2 || rect.height < 32 || !block.firstChild) return;
+    if (block.tagName !== 'TABLE') {
+        const x = Math.min(rect.right - 1, rect.left + 4);
+        const y = Math.min(rect.bottom - 1, top + 5);
+        const caret = document.caretPositionFromPoint?.(x, y) ?? document.caretRangeFromPoint?.(x, y);
+        const node = caret?.offsetNode ?? caret?.startContainer;
+        if (node?.nodeType === Node.TEXT_NODE && block.contains(node) && node.length) {
+            const index = Math.min(node.length - 1, caret.offset ?? caret.startOffset);
+            const line = character(top, node, index);
+            if (line != null && Math.abs(line) <= 50) return linePosition(block, node, index, line);
+        }
+    }
+    const result = visibleLine(block, top);
+    if (result) return linePosition(block, result.node.startContainer, result.node.startOffset, result.y);
+}
+
+export function lineDelta(node, block, top) {
+    if (!Number.isInteger(block.offset) || !Number.isFinite(block.line)) return null;
+    let offset = block.offset;
+    const rows = rowsOf(node);
+    if (rows?.length && block.rowHint != null && Number.isInteger(block.rowOffset) && blockHint(node) !== block.hint) {
+        const row = uniqueRow(node, rows, block.rowHint);
+        if (row) {
+            node = row;
+            offset = block.rowOffset;
+        }
+    }
+    const found = partAt(node, offset);
+    if (!found) return null;
+    const y = character(top, found.part, offset - found.start);
+    return y == null ? null : y - block.line;
+}
+
+function uniqueRow(node, rows, hint) {
+    // 只在正文真的改变时才查行。找一个摘要就够了，不为沿途每张表创建整张行索引。
+    const data = measured.has(node) && measure(node);
+    if (data?.lookup?.hint === hint) return data.lookup.found;
+    let found;
+    for (let i = 0; i < rows.length; i++) {
+        if (blockHint(rows[i]) !== hint) continue;
+        if (found) {
+            found = null; // 与从未出现过的 undefined 区分，重复行不能改去匹配另一张表。
+            break;
+        }
+        found = rows[i];
+    }
+    if (data) data.lookup = { hint, found };
+    return found;
+}
+
 // 记段落内容的数字摘要。编辑或表格回填在上面插入段落后，旧序号可能已指向另一个段落。
-export const blockHint = node => fingerprint(node.textContent ?? '');
+export function blockHint(node) {
+    const data = measured.has(node) && measure(node);
+    if (!data) return fingerprint(node.textContent ?? '');
+    return data.hint ??= fingerprint(node.textContent ?? '');
+}
+// 短段两侧都可能是几千行的大表，翻动时无需重读邻表。
+function measureAround(blocks, index) {
+    measure(blocks[index]);
+    measure(blocks[index - 1]);
+    measure(blocks[index + 1]);
+}
+
 export function blockKey(blocks, index) {
+    measureAround(blocks, index);
     return {
         hint: blockHint(blocks[index]),
         ...(blocks[index - 1] && { prev: blockHint(blocks[index - 1]) }),
@@ -263,6 +510,7 @@ export function resolveBlock(blocks, block) {
     if (!blocks || !block) return null;
     const original = blocks[block.index];
     if (block.hint == null) return original;
+    if (original) measureAround(blocks, block.index);
     // “……”等分隔句常常重复。先比相邻段落，只有两处前后文同样可信时才选离原位近的。
     const total = Number(block.prev != null) + Number(block.next != null);
     let best = original, score = -1;
@@ -283,6 +531,25 @@ export function resolveBlock(blocks, block) {
     for (let n = 1; n <= limit; n++) {
         if (consider(block.index - n) || consider(block.index + n)) break;
     }
+    // 前面增删段落、表内又增删了行，原块的序号和摘要会同时失效。
+    // 先查完完全吻合的块，只有找不到时才用行摘要；两处都能对上时不跨块猜测。
+    if (score < 0 && block.rowHint != null) {
+        let candidate;
+        const end = Math.min(block.index + limit, blocks.length - 1);
+        for (let i = Math.max(0, block.index - limit); i <= end; i++) {
+            const node = blocks[i];
+            if (node.tagName !== block.tag) continue;
+            const rows = rowsOf(node);
+            if (!rows?.length) continue;
+            const row = uniqueRow(node, rows, block.rowHint);
+            if (row === undefined) continue;
+            if (candidate || !row) return original;
+            candidate = node;
+        }
+        if (candidate) best = candidate;
+    }
+    // 旧序号可能早已偏离表格。后续布局校正直接复用实际目标的摘要和行。
+    if (best !== original) measure(best);
     return best;
 }
 

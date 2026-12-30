@@ -5,8 +5,10 @@ import { observeNavigation } from './navigation.js';
 const context = () => SillyTavern.getContext();
 const OPEN_MS = 1600;
 const MOVE_MS = 300;
+const SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' ']);
 const HISTORY_BATCH = 64;
 const ENTRY_MS = 650;
+const HISTORY_LIMIT_MS = 3500;
 const now = () => performance.now();
 const selected = chat => {
     const selection = document.getSelection();
@@ -55,6 +57,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     let origin = null;
     let originItem = null;
     let anchorItem = null;
+    let anchorCount = 0;
     let frame, glideFrame, idle, focusTimer, wheel, touch, touching, drag, smooth;
     let gestureUntil = 0;
     let keyMove = null;
@@ -108,24 +111,37 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         observeMessages();
     }
 
-    function observeMessages() {
-        for (const node of observed) {
-            if (node.parentElement !== chat) {
-                observed.delete(node);
-                sizes.unobserve(node);
-            }
-        }
-        for (const node of chat.children) {
-            if (!node.classList.contains('mes') || observed.has(node)) continue;
+    function observeMessage(node, attached) {
+        if (attached && node.classList?.contains('mes')) {
+            if (observed.has(node)) return;
             sizes.observe(node);
             observed.add(node);
+        } else if (observed.delete(node)) {
+            sizes.unobserve(node);
         }
+    }
+
+    function observeMessages(records) {
+        // 同一批里可能先删再插、移动或临时加一条。按回调时的位置判断，
+        // 不为单条变化重扫前面已展开的全部历史。
+        if (records?.length && records.every(record => record.addedNodes && record.removedNodes)) {
+            for (const { addedNodes, removedNodes } of records) {
+                for (const node of removedNodes) observeMessage(node, node.parentElement === chat);
+                for (const node of addedNodes) observeMessage(node, node.parentElement === chat);
+            }
+            return;
+        }
+        // 初次装载、重建观察器或没有增删明细时核对整份列表。
+        for (const node of observed) if (node.parentElement !== chat) observeMessage(node, false);
+        for (const node of chat.children) observeMessage(node, true);
     }
 
     function setSpot(target) {
         spot = target;
         quiet.track?.(target);
-        anchorItem = target && context().chat[target.id];
+        const list = target && context().chat;
+        anchorItem = list && list[target.id];
+        anchorCount = list?.length ?? 0;
     }
 
     function setOrigin(target) {
@@ -256,11 +272,9 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         const current = identify(spot, c.chat);
         if (!current) return;
         current.count = firstView ? openedCount : c.chat.length;
-        sync.write(key, current, firstView);
-        remoteAt = sync.local(key)?.time ?? remoteAt;
-        if (!firstView && spot.id === c.chat.length - 1 && !anchorItem.is_user) {
-            sync.write(versionOf(key, anchorItem).key, current);
-        }
+        const variant = !firstView && spot.id === c.chat.length - 1 && !anchorItem.is_user
+            ? versionOf(key, anchorItem).key : null;
+        remoteAt = sync.write(key, current, firstView, variant) ?? sync.local(key)?.time ?? remoteAt;
     }
 
     function rememberMovement(known = null) {
@@ -277,6 +291,11 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         bookmark();
     }
 
+    // 只给已确定的目标留出排版时间，不能延长接收远端进度的窗口。
+    function allowHistoryBatch() {
+        if (entry) entry.renderUntil = Math.min(entry.limit, now() + ENTRY_MS);
+    }
+
     // 酒馆只渲染末尾一段历史。按需分批展开至真正阅读的消息。
     async function expandHistory(target, current) {
         if (!messageAt(chat, target.id) && chat.querySelector('#show_more_messages')) {
@@ -288,7 +307,12 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
                     await showMoreMessages(Math.min(first - target.id, HISTORY_BATCH));
                     const next = Number(chat.querySelector(':scope > .mes[mesid]')?.getAttribute('mesid'));
                     if (next >= first) break;
-                    if (next > target.id && current()) await nextPaint(signal);
+                    if (next > target.id && current()) {
+                        // 位置已经确定，酒馆还在分批渲染旧消息。只有真正补完一批并向前
+                        // 推进才续等，卡住的通知、迟到的网络请求和前台阅读都不能续期。
+                        allowHistoryBatch();
+                        await nextPaint(signal);
+                    }
                 }
             } catch {
                 if (active()) console.warn('[st-chat-reading] Could not expand message history');
@@ -300,7 +324,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     function prepareHistory() {
         if (!spot || !anchorItem || !active() || !quiet.active() || !chat.querySelector('#show_more_messages')) return;
         const list = context().chat;
-        const target = matchSpot(identify(spot, list, anchorItem), list, anchorItem);
+        const target = matchSpot(identify(spot, list, anchorItem), list, anchorItem, anchorCount);
         if (!target) return;
         const first = () => Math.max(0, target.id - (quiet.earlier?.() ?? 0));
         const id = first();
@@ -322,7 +346,11 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     async function reveal(target, ticket, time = 0, allowed = () => true) {
         const current = () => ticket === revision && active() && allowed();
         if (!target || !current()) return;
-        if (!messageAt(chat, target.id)) await expandHistory(target, current);
+        if (!messageAt(chat, target.id)) {
+            // 接近截止时才收到有效位置，也给第一批完整的渲染时间。
+            allowHistoryBatch();
+            await expandHistory(target, current);
+        }
         if (!current() || !messageAt(chat, target.id)) return;
         if (time) remoteAt = time;
         setSpot(target);
@@ -330,6 +358,12 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         openUntil = now() + OPEN_MS;
         restore();
         schedule();
+        // 已确认的历史刚补齐时，较慢的网络读取可能仍在路上。过了接手窗口
+        // 就展示本机位置，不要继续等网络，也不能让它稍后盖过这一屏。
+        if (entry) {
+            entry.renderUntil = 0;
+            if (now() >= entry.deadline) finishEntry();
+        }
         onUpdate();
     }
 
@@ -340,7 +374,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }
 
     const localVersion = variant => variant && sync.local(variant.key, variant.legacy);
-    const readVersion = variant => variant ? sync.read(variant.key, variant.legacy) : null;
+    const readVersion = (variant, batch) => variant ? sync.read(variant.key, variant.legacy, batch) : null;
 
     function chooseRecord(record, alternate) {
         const list = context().chat;
@@ -355,8 +389,10 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         if (returning && (composing || !canResume(context()))) return;
         const ticket = revision;
         const other = !version && lastVersion();
-        const records = await Promise.all([version ? readVersion(version) : sync.read(key), readVersion(other)]);
-        if (ticket !== revision || (opening && opening !== entry)) return;
+        // 聊天和备选共用本次读取。下一次切回即使紧挨着这次，也要拿到自己的新进度。
+        const batch = { opening: !returning && !version };
+        const records = await Promise.all([version ? readVersion(version, batch) : sync.read(key, null, batch), readVersion(other, batch)]);
+        if (ticket !== revision || (opening && (opening !== entry || now() > opening.deadline))) return;
         if (returning && (composing || !canResume(context()))) return;
         if (sync.isFuture(remoteAt)) remoteAt = 0;
         const count = records[0]?.spot.count ?? (records[0]?.spot.id + 1);
@@ -409,15 +445,22 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         };
         if (!first || !settings.silent || !settings.steady || document.hidden
             || !(history || rename || (settings.remember && settings.sync))) return resolve(null);
-        const token = entry = {};
+        const start = now();
+        const token = entry = { deadline: start + ENTRY_MS, limit: start + HISTORY_LIMIT_MS, renderUntil: 0 };
         chat.classList.add('st-cr-entering');
-        token.timer = setTimeout(() => {
+        function expire() {
             if (token !== entry) return;
+            const remaining = token.renderUntil - now();
+            if (remaining > 0) {
+                token.timer = setTimeout(expire, Math.ceil(remaining));
+                return;
+            }
             // 让已经显示的第一屏保持稳定。之后才补齐的历史留到下一次接手。
             revision++;
             if (!manual) remoteAt = 0;
             finishEntry(token);
-        }, ENTRY_MS);
+        }
+        token.timer = setTimeout(expire, ENTRY_MS);
         try {
             await Promise.all([history, resolve(token)]);
         } finally {
@@ -472,12 +515,13 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         const incoming = !moved && transferring && handoff.ticket === revision && Math.abs(delta) <= 1
             && c.chat.length >= (handoff.record.spot.count ?? 0) && handoff.integrity === c.chatMetadata?.integrity
             && exactMatch(handoff.record.spot, c.chat) && handoff.record.spot;
-        const previous = unloaded?.ticket === revision ? unloaded.target : spot && anchorItem && identify(spot, c.chat, anchorItem);
+        const pending = unloaded?.ticket === revision ? unloaded.target : null;
+        const previous = pending ?? (spot && anchorItem && identify(spot, c.chat, anchorItem));
         const candidate = !same && key && next && previous && integrity && integrity === c.chatMetadata?.integrity
             && (settings.steady || (settings.remember && manual)) && matchSpot(previous, c.chat);
         const rename = candidate && { from: key, to: next, spot: candidate, time: remoteAt };
         const prior = same && previous && (settings.steady || (settings.remember && manual) || (reloading && delta))
-            ? matchSpot(previous, c.chat, anchorItem) : null;
+            ? matchSpot(previous, c.chat, pending ? null : anchorItem, pending?.count ?? anchorCount) : null;
         // 松手后浏览器仍可能带着惯性往下走。只接续临时画面上尚在发生的真实手势。
         const glide = same && reloading && quiet.takeGlide?.();
         const continued = same && !smooth && (moving() || touch || glide)
@@ -644,7 +688,8 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         const diff = top - lastTop;
         if (Math.abs(diff) < 0.5) return;
         // 按键明确要求向上时，迟到的宿主跳底不属于本次翻页。
-        if (keyMove && settings.steady && diff > 0 && atEnd() && ['Home', 'PageUp', 'ArrowUp'].includes(keyMove.name)) {
+        if (keyMove && settings.steady && diff > 0
+            && (keyMove.name === 'Home' || keyMove.name === 'PageUp' || keyMove.name === 'ArrowUp') && atEnd()) {
             finishMovement();
             restore();
             return;
@@ -780,9 +825,16 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }
 
     function optionsChanged(option) {
-        if (!settings.silent) cancelGlide();
+        if (!settings.silent) {
+            cancelGlide();
+            if (entry) {
+                finishEntry();
+                revision++;
+            }
+        }
         chat.classList.toggle('st-cr-steady', settings.steady);
         if (['remember', 'sync', 'reset'].includes(option)) {
+            finishEntry();
             revision++;
             void sync.flush();
         }
@@ -840,30 +892,43 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         });
     }
     listen(document, 'keydown', event => {
+        if (!event.isTrusted) return;
         cancelPendingInput();
-        if (!event.isComposing && event.ctrlKey && event.shiftKey && ['ArrowUp', 'ArrowDown'].includes(event.key)) {
+        if (event.isComposing || event.altKey || event.metaKey) return;
+        // 酒馆会取消这两个快捷键的默认动作，再自行滚动聊天区。
+        if (event.ctrlKey && event.shiftKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
             wheel = null;
             intent();
             shortcutUntil = gestureUntil = now() + 450;
             endSoon();
             return;
         }
-        if (event.isComposing || event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;
-        if (event.target !== document.body && !chat.contains(event.target)) return;
-        if (event.target.closest('input, textarea, button, select, [contenteditable]')) return;
-        if (['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' '].includes(event.key)) {
-            wheel = null;
-            intent(event.isTrusted ? event.key : null);
-            endSoon();
-        }
-    }, true);
+        // 等控件处理完按键再判断。按钮上的空格用于激活，翻页键仍交给浏览器，
+        // 即使焦点随按钮滚出了画面，下一次翻页也应继续生效。
+        if (event.defaultPrevented || event.ctrlKey || !SCROLL_KEYS.has(event.key)) return;
+        const target = event.target;
+        if (target !== document.body && !chat.contains(target)) return;
+        if (target.isContentEditable || target.closest('input, textarea, select, [role="textbox"], [role="combobox"], [role="spinbutton"], [role="slider"]')) return;
+        if (event.key === ' ' && target.closest('button, summary, [role="button"]')) return;
+        wheel = null;
+        intent(event.key);
+        endSoon();
+    });
     listen(chat, 'scroll', scrolled);
     listen(chat, 'scrollend', finishMovement);
-    listen(document, 'compositionstart', () => { cancelPendingInput(); composing = true; revision++; }, true);
+    listen(document, 'compositionstart', () => {
+        cancelPendingInput();
+        finishEntry();
+        composing = true;
+        revision++;
+    }, true);
     listen(document, 'compositionend', () => { composing = false; }, true);
     listen(document, 'input', event => {
         if (event.target.id === 'send_textarea' || chat.contains(event.target)) {
-            if (event.isTrusted) cancelPendingInput();
+            if (event.isTrusted) {
+                cancelPendingInput();
+                finishEntry();
+            }
             revision++;
         }
     }, true);
@@ -877,12 +942,12 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     listen(window, 'focus', focusChanged);
     listen(window, 'blur', focusChanged);
     listen(window, 'pageshow', focusChanged);
-    const messages = new MutationObserver(() => {
+    const messages = new MutationObserver(records => {
         // 主动切换聊天时，原生界面会先清掉旧列表。趁它读取新聊天，并行取一次进度。
         if (key && settings.silent && !document.hidden && !chat.childElementCount && !quiet.active() && !context().chat.length) {
             sync.prefetch();
         }
-        observeMessages();
+        observeMessages(records);
         schedule();
     });
     messages.observe(chat, { childList: true });

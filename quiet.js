@@ -1,4 +1,4 @@
-import { blockKey, conversation, crossing, identify, lineDelta, matchSpot, messageAt, resolveBlock } from './anchors.js';
+import { blockKey, conversation, crossing, identify, lineDelta, linePosition, matchSpot, messageAt, resolveBlock, visibleLine } from './anchors.js';
 
 const MAX_WAIT = 6000;
 const BATCH = 48;
@@ -78,58 +78,8 @@ function readingLine(list, top) {
     const rect = node.getBoundingClientRect();
     const block = { row, node, y: rect.top - top };
     if (block.y >= -2 || rect.height < 32) return block;
-    const range = document.createRange();
-    function at(text, index) {
-        range.setStart(text, index);
-        range.setEnd(text, index + 1);
-        return range.getBoundingClientRect();
-    }
-    // Markdown 的表格、列表和引用会在各行间留下换行文本。零高节点的 bottom
-    // 可能是 0，直接比较会破坏二分的顺序。向右找实际占行的节点，再缩小搜索区间。
-    function first(length, bottom) {
-        let low = 0;
-        let high = length;
-        let found = length;
-        while (low < high) {
-            const mid = (low + high) >>> 1;
-            let index = mid;
-            let edge = bottom(index);
-            while (edge == null && ++index < high) edge = bottom(index);
-            if (index === high) high = mid;
-            else if (edge <= top + 5) low = index + 1;
-            else {
-                found = index;
-                high = mid;
-            }
-        }
-        return found;
-    }
-    function findLine(text) {
-        while (text?.firstChild) {
-            // 表格首列可能只有居中的短编号，真正贴着上沿的是另一格里的长正文。
-            if (text.tagName === 'TR') {
-                for (const cell of text.cells) {
-                    const result = findLine(cell);
-                    if (result) return result;
-                }
-                return null;
-            }
-            const children = text.childNodes;
-            const index = children.length === 1 ? 0 : first(children.length, i => {
-                const child = children[i];
-                const box = child.nodeType === Node.TEXT_NODE
-                    ? child.length && at(child, child.length - 1) : child.getBoundingClientRect();
-                return box?.height ? box.bottom : null;
-            });
-            text = children[index];
-        }
-        if (text?.nodeType !== Node.TEXT_NODE) return null;
-        const index = first(text.length, i => at(text, i).bottom);
-        if (index === text.length) return null;
-        const line = at(text, index);
-        return line.height && Math.abs(line.top - top) <= 50 ? { row, block: node, node: range, y: line.top - top } : null;
-    }
-    return findLine(node) ?? block;
+    const found = visibleLine(node, top);
+    return found ? { row, block: node, ...found } : block;
 }
 
 // 只接续独立一段的普通图片。远程或动态资源的查询参数可能直接决定图片内容；
@@ -140,22 +90,86 @@ function plainImage(node) {
         && !node.parentElement.textContent.trim();
 }
 
-function sameImage(prior, next) {
-    if (prior.alt !== next.alt || !next.src) return false;
-    if (prior.src === next.src) return true;
-    try {
-        const a = new URL(prior.src);
-        const b = new URL(next.src);
-        return a.origin === location.origin && b.origin === a.origin && a.pathname === b.pathname && a.hash === b.hash
-            && /^\/(?:img|user\/images)\/.+\.(?:avif|gif|jpe?g|png|webp)$/i.test(a.pathname);
-    } catch {
-        return false;
+// 插删正文会改变图片的段号。动态资源保留完整查询串，本地静态图只忽略缓存参数。
+function pictureKey(image) {
+    let src = image.src;
+    if (src.startsWith(location.origin + '/') && src.includes('?')) {
+        const url = new URL(src);
+        if (/^\/(?:img|user\/images)\/.+\.(?:avif|gif|jpe?g|png|webp)$/i.test(url.pathname)) {
+            url.search = '';
+            src = url.href;
+        }
     }
+    return image.alt.length + ':' + image.alt + src;
+}
+
+function pictureIndex(images) {
+    // 只有同一条消息里重复出现的图才按前后文分组，直接用原字符串作键。
+    // 连两侧文字都相同时不猜次序。已加载的图和有自定义尺寸的图也参与判重。
+    function add(near, image) {
+        const p = image.parentElement;
+        const prev = p.previousElementSibling?.textContent;
+        const next = p.nextElementSibling?.textContent;
+        if (!near.has(prev)) near.set(prev, new Map());
+        const group = near.get(prev);
+        group.set(next, group.has(next) ? null : image);
+    }
+    const byKey = new Map();
+    for (const image of images) {
+        const key = pictureKey(image);
+        const entry = byKey.get(key);
+        if (!entry) {
+            byKey.set(key, { image });
+            continue;
+        }
+        if (!entry.near) {
+            entry.near = new Map();
+            add(entry.near, entry.image);
+        }
+        add(entry.near, image);
+    }
+    return byKey;
+}
+
+function picturePair(before, after) {
+    const selector = ':scope > p > img:only-child[src]';
+    const next = after.querySelectorAll(selector);
+    // 命中浏览器缓存的常见情况不必取旧段落、序列化长文本或比较图片网址。
+    for (const image of next) {
+        if (!image.complete && !image.naturalWidth && plainImage(image)) {
+            return { before: pictureIndex(before.querySelectorAll(selector)), after: pictureIndex(next) };
+        }
+    }
+    return null;
+}
+
+function findPicture(pair, source) {
+    const key = pictureKey(source);
+    const before = pair.before.get(key);
+    const after = pair.after.get(key);
+    if (!before || !after) return null;
+    const p = source.parentElement;
+    const prev = p.previousElementSibling?.textContent;
+    const next = p.nextElementSibling?.textContent;
+    if (before.near && before.near.get(prev)?.get(next) !== source) return null;
+    if (after.near) return after.near.get(prev)?.get(next);
+    const image = after.image;
+    const left = image.parentElement.previousElementSibling?.textContent === prev;
+    const right = image.parentElement.nextElementSibling?.textContent === next;
+    if (left && right) return image;
+    // 紧挨着图片增删一段时，只剩一侧可比。两边都只有这张图、完整网址不变，
+    // 且另一侧有可核对的文字才接续。缺少邻居和空白都不能单独作为证据。
+    if (!before.near && source.src === image.src && ((left && prev?.trim()) || (right && next?.trim()))) return image;
+    return null;
 }
 
 // 末页图片还没解码时，浏览器会把 scrollTop 截短。临时给图片标上旧画面中的尺寸，
 // 不触碰 src、事件处理器和内联样式。别人重新指定尺寸后，即使值相同也归对方管理。
-function holdImage(image, box, held) {
+function holdImage(image, box, held, intrinsic) {
+    const now = performance.now();
+    intrinsic.until ??= now + MAX_WAIT;
+    const remaining = intrinsic.until - now;
+    if (remaining <= 0) return;
     const parent = image.parentElement;
     const text = parent.parentElement;
     const size = { width: String(Math.round(box.width)), height: String(Math.round(box.height)) };
@@ -166,15 +180,16 @@ function holdImage(image, box, held) {
     observer.observe(image, { attributes: true });
     observer.observe(parent, { childList: true });
     observer.observe(text, { childList: true });
-    const timer = setTimeout(clear, MAX_WAIT);
+    const timer = setTimeout(clear, remaining);
     image.addEventListener('load', clear);
     image.addEventListener('error', clear);
     held.set(image, clear);
     function clear() {
-        release(observer.takeRecords());
+        return release(observer.takeRecords());
     }
     function release(records) {
-        if (!held.delete(image)) return;
+        if (held.get(image) !== clear) return;
+        held.delete(image);
         observer.disconnect();
         clearTimeout(timer);
         image.removeEventListener('load', clear);
@@ -182,10 +197,14 @@ function holdImage(image, box, held) {
         for (const key of Object.keys(size)) {
             if (image.getAttribute(key) === size[key] && !records.some(r => r.attributeName === key)) image.removeAttribute(key);
         }
+        // 连续刷新只交接尚未解码、仍归本插件管理的尺寸。原节点立即还原，
+        // 接手方也沿用第一次等待的截止时间，不能靠重复刷新无限延长。
+        if (!image.isConnected && !image.complete && !records.some(r => r.target === image || r.target === parent)
+            && intrinsic.until > performance.now() && plainImage(image)) return intrinsic;
     }
 }
 
-function makeView(chat, rows, sheet, spot, selection, barStyle, progress, boxes, items) {
+function makeView(chat, rows, sheet, spot, selection, barStyle, progress, boxes, items, carried, oldCount) {
     const host = document.createElement('div');
     host.dataset.stcrQuiet = '';
     host.inert = true;
@@ -265,10 +284,15 @@ function makeView(chat, rows, sheet, spot, selection, barStyle, progress, boxes,
             for (const child of source.childNodes) copy(child, element);
         } else {
             // 先用原图的固有尺寸做布局。未分配绘制预算的图片也保留原来的高度。
-            element.width = source.naturalWidth || source.width;
-            element.height = source.naturalHeight || source.height;
-            if (pixels && source.complete && source.naturalWidth && source.naturalHeight) images.push({ source, element });
-            if (source.complete && source.naturalWidth && source.naturalHeight && plainImage(source)) pictures.push({ source, element });
+            const previous = carried?.get(source);
+            const ready = source.complete && source.naturalWidth && source.naturalHeight;
+            element.width = source.naturalWidth || previous?.width || source.width;
+            element.height = source.naturalHeight || previous?.height || source.height;
+            if (pixels && ready) images.push({ source, element });
+            if ((ready || previous) && plainImage(source)) {
+                const intrinsic = ready ? { width: source.naturalWidth, height: source.naturalHeight } : previous;
+                pictures.push({ source, element, intrinsic });
+            }
         }
     }
 
@@ -323,36 +347,35 @@ function makeView(chat, rows, sheet, spot, selection, barStyle, progress, boxes,
         if (!item) return null;
         const messages = SillyTavern.getContext().chat;
         const target = { id: Number(source.getAttribute('mesid')), ...position };
-        return matchSpot(identify(target, messages, item), messages, item);
+        return matchSpot(identify(target, messages, item), messages, item, oldCount);
     }
 
     function reserveImages(held) {
         if (!pictures.length) return;
         const frame = chat.getBoundingClientRect();
         const visible = [], above = [];
-        for (const { source, element } of pictures) {
+        for (const { source, element, intrinsic } of pictures) {
             const box = element.getBoundingClientRect();
             if (box.top >= frame.bottom || box.width < 1 || box.height < 1) continue;
-            (box.bottom <= frame.top ? above : visible).push({ source, box });
+            (box.bottom <= frame.top ? above : visible).push({ source, box, intrinsic });
         }
         // 上方图片解码时也会推走正在读的行，有时比 load 回调早一帧。
         // 只核对屏内和上方最近一批。下方还没读到的图片交给页面正常加载。
         above.sort((a, b) => b.box.bottom - a.box.bottom);
         const matched = new Map();
-        for (const { source, box } of visible.concat(above.slice(0, BATCH))) {
+        for (const { source, box, intrinsic } of visible.concat(above.slice(0, BATCH))) {
             if (!plainImage(source)) continue;
             const row = source.closest('.mes[mesid]');
-            if (!matched.has(row)) matched.set(row, matchRow(row));
-            const position = matched.get(row);
-            if (!position) continue;
-            const paragraph = source.parentElement;
-            const index = Array.prototype.indexOf.call(paragraph.parentElement.children, paragraph);
-            const next = messageAt(chat, position.id)?.querySelector('.mes_text')?.children[index];
-            const image = next?.firstElementChild;
-            if (!plainImage(image) || image.complete || image.naturalWidth || !sameImage(source, image)) continue;
-            if (next.previousElementSibling?.textContent !== paragraph.previousElementSibling?.textContent
-                || next.nextElementSibling?.textContent !== paragraph.nextElementSibling?.textContent) continue;
-            holdImage(image, box, held);
+            if (!matched.has(row)) {
+                const position = matchRow(row);
+                const text = position && messageAt(chat, position.id)?.querySelector('.mes_text');
+                matched.set(row, text && picturePair(source.parentElement.parentElement, text));
+            }
+            const pair = matched.get(row);
+            if (!pair) continue;
+            const image = findPicture(pair, source);
+            if (!plainImage(image) || image.complete || image.naturalWidth || !image.src) continue;
+            holdImage(image, box, held, intrinsic);
         }
     }
 
@@ -424,11 +447,7 @@ function makeView(chat, rows, sheet, spot, selection, barStyle, progress, boxes,
             const index = Array.prototype.indexOf.call(blocks, prior);
             target.block = { index, tag: prior.tagName, y: node.getBoundingClientRect().top - top, ...blockKey(blocks, index) };
             if (line.block && prior.textContent === node.textContent) {
-                const prefix = document.createRange();
-                prefix.setStart(node, 0);
-                prefix.setEnd(line.node.startContainer, line.node.startOffset);
-                target.block.offset = prefix.toString().length;
-                target.block.line = line.y;
+                Object.assign(target.block, linePosition(node, line.node.startContainer, line.node.startOffset, line.y));
             }
         }
         const matched = matchRow(originals.get(line.row), target);
@@ -638,16 +657,28 @@ export function createQuiet(chat, settings, signal) {
         }
     }
 
-    // 读到一半再开启静默时，已有消息不会重新触发插入事件，媒体也要从现在开始量。
+    function readProgress() {
+        top = chat.scrollTop;
+        progress = chat.childElementCount > BATCH * 2
+            ? Math.min(1, Math.max(0, top / Math.max(1, chat.scrollHeight - chat.clientHeight))) : 0;
+    }
+
+    // 关闭期间不逐帧测量。读到一半再开启时，先取当前进度，已有消息也要重新登记。
     function refresh() {
         if (!settings.silent || signal.aborted || pending) return;
+        readProgress();
         rememberRows(chat.children, SillyTavern.getContext().chat);
         watchLayout();
     }
 
     function changed(records) {
+        let carried;
         if (heldImages.size && records.some(record => record.removedNodes.length)) {
-            for (const [image, clear] of heldImages) if (!chat.contains(image)) clear();
+            for (const [image, clear] of heldImages) {
+                if (chat.contains(image)) continue;
+                const intrinsic = clear();
+                if (intrinsic) (carried ??= new WeakMap()).set(image, intrinsic);
+            }
         }
         if (!chat.childElementCount) media?.clear();
         else if (settings.silent) {
@@ -663,10 +694,12 @@ export function createQuiet(chat, settings, signal) {
         if (!core?.isChatLoading || !valid() || !chat.clientHeight) return;
         const rows = records.flatMap(record => Array.from(record.removedNodes))
             .filter(row => row.matches?.('.mes[mesid], #show_more_messages, #tableStatusContainer'));
-        if (!rows.some(row => row.matches('.mes.last_mes'))) return;
+        const last = rows.findLast(row => row.matches('.mes.last_mes'));
+        if (!last) return;
         try {
             sheet ??= viewStyles();
-            const view = makeView(chat, rows, sheet, spot, selection, barStyle, spot?.end ? 1 : progress, media?.boxes, items);
+            const oldCount = Number(last.getAttribute('mesid')) + 1;
+            const view = makeView(chat, rows, sheet, spot, selection, barStyle, spot?.end ? 1 : progress, media?.boxes, items, carried, oldCount);
             pending = { ...view, selection, moved: 0, glideUntil: 0, timer: setTimeout(stop, MAX_WAIT) };
             chat.append(view.host);
             chat.scrollTo({ top: view.align(top), behavior: 'instant' });
@@ -727,11 +760,12 @@ export function createQuiet(chat, settings, signal) {
             listen(document, type, () => { touchMotion = false; });
         }
         listen(chat, 'scroll', () => {
-            if (!pending && chat.childElementCount) {
-                top = chat.scrollTop;
-                if (chat.childElementCount > BATCH * 2) progress = Math.min(1, Math.max(0, top / Math.max(1, chat.scrollHeight - chat.clientHeight)));
+            if (!settings.silent) return;
+            if (!pending) {
+                if (chat.childElementCount) readProgress();
+                return;
             }
-            if (!pending?.host) return;
+            if (!pending.host) return;
             try {
                 follow();
                 pending.base += pending.extend();

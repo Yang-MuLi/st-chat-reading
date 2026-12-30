@@ -23,16 +23,19 @@ const filePath = name => '/user/files/' + name;
 const validDevice = id => typeof id === 'string' && /^[0-9a-f]{24}$/.test(id);
 const newDevice = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), n => n.toString(16).padStart(2, '0')).join('');
 
-function namespace() {
-    if (accountsEnabled && !currentUser?.handle) return null;
-    return 'st-chat-reading-v2-' + hash(getCurrentUserHandle()) + '-';
+function accountHandle() {
+    return accountsEnabled && !currentUser?.handle ? null : getCurrentUserHandle();
+}
+
+function namespace(handle = accountHandle()) {
+    return handle == null ? null : 'st-chat-reading-v2-' + hash(handle) + '-';
 }
 
 // 每个字段都重新挑出来，避免把未来新增的 DOM、消息内容或草稿一起存下。
 function position(raw) {
     if (!unsigned(raw?.id) || raw.end || !Number.isFinite(raw.y)) return null;
     const spot = { id: raw.id, y: raw.y };
-    for (const key of ['swipe', 'stamp', 'mark', 'count', 'branch']) {
+    for (const key of ['swipe', 'stamp', 'mark', 'count', 'branch', 'textHint']) {
         if (raw[key] == null) continue;
         if (!unsigned(raw[key])) return null;
         spot[key] = raw[key];
@@ -43,7 +46,7 @@ function position(raw) {
         spot.block = { index: block.index, tag, y: block.y };
         if (unsigned(block.offset)) spot.block.offset = block.offset;
         if (Number.isFinite(block.line)) spot.block.line = block.line;
-        for (const key of ['hint', 'prev', 'next']) {
+        for (const key of ['hint', 'prev', 'next', 'rowHint', 'rowOffset']) {
             if (unsigned(block[key])) spot.block[key] = block[key];
         }
     }
@@ -55,10 +58,23 @@ function newest(entries) {
     return new Map([...entries].sort((a, b) => a[1].time - b[1].time).slice(-MAX_SPOTS));
 }
 
+// 同源标签页往往只动了一条记录。position 已统一字段顺序，逐项核对即可跳过
+// 未变的行。遍历实际字段，给位置加新提示时不用在这里维护第二份清单。
+function samePosition(a, b) {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    for (const key in a) {
+        if (key === 'block' ? !samePosition(a.block, b.block) : a[key] !== b[key]) return false;
+    }
+    for (const key in b) if (!(key in a)) return false;
+    return true;
+}
+
 // 两台设备恰好在同一毫秒操作时也要有固定顺序，不能由哪个请求先返回决定。
 function newer(entry, previous) {
     if (!previous) return true;
     if (entry.time !== previous.time) return entry.time > previous.time;
+    if (samePosition(entry.spot, previous.spot)) return false;
     return JSON.stringify(entry.spot) > JSON.stringify(previous.spot);
 }
 
@@ -245,9 +261,19 @@ export async function cleanSync() {
  * @param {AbortSignal} signal 停用扩展时取消请求和排队中的保存
  */
 export function createSync(settings, signal) {
-    const prefix = namespace();
-    const enabled = () => prefix && !signal.aborted && settings.remember && namespace() === prefix;
+    const handle = accountHandle();
+    const prefix = namespace(handle);
+    const enabled = () => prefix && !signal.aborted && settings.remember && accountHandle() === handle;
     const linked = () => enabled() && settings.sync;
+    // 每次翻页仍核对当前账号。只在本实例复用聊天与备选这两个高频键的摘要。
+    const ids = new Map();
+    function positionId(key) {
+        if (!ids.has(key)) {
+            if (ids.size === 2) ids.clear();
+            ids.set(key, hash(key));
+        }
+        return ids.get(key);
+    }
     let state, serialized = null;
     try {
         if (prefix) {
@@ -297,7 +323,8 @@ export function createSync(settings, signal) {
     }
 
     const pending = queued(state, cache);
-    let own, reading, saving, fixing, saveTimer, cacheTimer, opening;
+    let own, reading, saving, fixing, saveTimer, cacheTimer, opening, foreground;
+    const batches = new WeakMap();
     let atLimit = false;
     let suspect = new Map();
     let revision = 0;
@@ -313,6 +340,7 @@ export function createSync(settings, signal) {
         saveTimer = opening = reading = own = serialized = null;
         pending.clear();
         cache.clear();
+        ids.clear();
         suspect.clear();
         device = newDevice();
         clearing = null;
@@ -369,7 +397,7 @@ export function createSync(settings, signal) {
                 cache.set(id, entry);
                 if (other.has(id)) pending.set(id, entry);
                 else pending.delete(id);
-            } else if (!other.has(id) && !newer(previous, entry)) {
+            } else if (pending.has(id) && !other.has(id) && !newer(previous, entry)) {
                 pending.delete(id);
             }
         }
@@ -401,10 +429,11 @@ export function createSync(settings, signal) {
         }
     }
 
-    function remember(id, entry) {
+    function remember(id, entry, defer = false) {
         cache.set(id, entry);
         if (cache.size > MAX_SPOTS) cache = newest(cache);
         dirty = true;
+        if (defer) return;
         clearTimeout(cacheTimer);
         cacheTimer = setTimeout(persist, 120);
     }
@@ -473,23 +502,26 @@ export function createSync(settings, signal) {
         return missing;
     }
 
-    async function load(review) {
+    async function load(review, view, readOnly) {
         if (resetting()) return null;
-        const active = lifetime();
+        const account = lifetime();
+        const active = view ? AbortSignal.any([account, view.controller.signal]) : account;
         const name = filename();
         const ticket = revision;
         const valid = () => ticket === revision && linked() && !active.aborted;
+        // 另一轮保存、校时或迁移已经接管本机文件时，前台仍能读新进度，
+        // 但不能用先前下载的文件覆盖现在的上传底稿。
+        const before = own;
+        const managesFile = () => !readOnly && before === own;
         const queuedBefore = new Map(pending);
         let trusted = false;
-        let affected;
+        let affected, deviceRows;
         const names = await list(prefix, active, time => {
-            if (!valid()) return;
+            if (!valid() || !managesFile()) return;
             calibrate(time);
             trusted = true;
         });
         if (!valid()) return null;
-        const missing = checkDevice(names, name);
-        if (review && !missing) own = null;
         const origins = review && new WeakMap();
         const result = new Map();
         const files = await Promise.allSettled(names.slice(0, MAX_DEVICES).map(async file => {
@@ -504,15 +536,21 @@ export function createSync(settings, signal) {
                     affected.set(id, row);
                     records.set(id, { spot: row.spot, time: FIRST_VIEW });
                 }
-                suspect = affected;
-                own = newest(merge(review ? new Map() : (own ?? new Map()), records, ceiling));
+                deviceRows = records;
             }
             if (origins) for (const row of records.values()) origins.set(row, file);
             merge(result, records, ceiling);
             return true;
         }));
         if (!valid()) return null;
-        if (trusted && affected?.size) fixFuture(name, affected, active);
+        if (!managesFile()) return result;
+        const missing = checkDevice(names, name);
+        if (review && !missing) own = null;
+        if (deviceRows) {
+            suspect = affected;
+            own = newest(merge(own ?? new Map(), deviceRows, now() + FUTURE_MS));
+        }
+        if (trusted && affected?.size) fixFuture(name, affected, account);
         if (files.some(file => file.status === 'rejected')) console.warn('[st-chat-reading] Incomplete file read');
         // 断网前的旧操作不能抢回另一端后来读到的位置。响应途中刚发生的手势留给下一次同步。
         for (const [id, entry] of queuedBefore) {
@@ -539,13 +577,21 @@ export function createSync(settings, signal) {
         return result;
     }
 
-    function snapshot(review) {
-        if (reading) return reading;
-        const task = load(review).catch(() => {
-            if (linked()) console.warn('[st-chat-reading] Sync unavailable');
+    function snapshot(review, view) {
+        if (!view && reading) {
+            // 改名、保存已经借用了这次读取。下一次切回可并行取新进度，不能取消它。
+            if (foreground?.promise === reading) foreground.shared = true;
+            return reading;
+        }
+        const readOnly = Boolean(view && (reading || saving || fixing));
+        const task = load(review, view, readOnly).catch(() => {
+            if (linked() && !view?.controller.signal.aborted) console.warn('[st-chat-reading] Sync unavailable');
             return null;
-        }).finally(() => { if (reading === task) reading = null; });
-        reading = task;
+        }).finally(() => {
+            if (reading === task) reading = null;
+            if (foreground === view) foreground = null;
+        });
+        if (!readOnly) reading = task;
         return task;
     }
 
@@ -573,7 +619,7 @@ export function createSync(settings, signal) {
     function local(key, fallback = null, records) {
         if (!enabled() || !key) return null;
         reconcile();
-        const id = hash(key);
+        const id = positionId(key);
         let entry = cache.get(id);
         if (!entry && fallback) {
             const original = legacyId(cache, fallback);
@@ -587,24 +633,50 @@ export function createSync(settings, signal) {
         return entry ? { time: entry.time, spot: position(entry.spot) } : null;
     }
 
-    // 自动加载上次聊天时，与酒馆读角色和历史并行。只供首次打开消费一次。
+    // 只合并同一次交接的通用键与备选键。前一次打开或切回发出的请求，
+    // 即使尚未返回，也可能已经拍到了另一端上次翻页之前的位置。
+    function startView() {
+        if (foreground) {
+            foreground.superseded = true;
+            if (!foreground.shared) {
+                foreground.controller.abort();
+                if (reading === foreground.promise) reading = null;
+            }
+        }
+        const view = foreground = { controller: new AbortController() };
+        view.promise = snapshot(null, view);
+        return view;
+    }
+
+    // 自动打开或切换聊天时与宿主读取历史并行。首次读取立即认领预取，不等应答。
     function prefetch() {
         if (!linked()) return;
         reconcile();
-        if (!resetting()) opening = { time: ticks(), promise: snapshot() };
+        if (!resetting()) opening = { time: ticks(), view: startView() };
     }
 
-    async function read(key, fallback = null) {
+    function viewFor(batch) {
+        const shared = batches.get(batch);
+        if (shared) return shared;
+        const initial = opening;
+        opening = null;
+        if (!batch && !initial) return null;
+        const view = initial && (!batch || batch.opening) && ticks() - initial.time < 1500 ? initial.view : startView();
+        if (batch) batches.set(batch, view);
+        return view;
+    }
+
+    async function read(key, fallback = null, batch = null) {
         if (!linked() || !key) return local(key, fallback);
         reconcile();
         const active = connection.signal;
-        let id = hash(key);
+        let id = positionId(key);
         const before = cache.get(id);
         const previous = fallback && !before ? new Map(cache) : null;
-        const initial = opening;
-        const records = await (initial && ticks() - initial.time < 1500 ? initial.promise : snapshot());
-        if (opening === initial) opening = null;
+        const view = viewFor(batch);
+        const records = await (view?.promise ?? snapshot());
         reconcile();
+        if (view?.superseded) return null;
         if (active.aborted) return local(key, fallback);
         if (previous && !cache.has(id) && !records?.has(id)) id = legacyId(records, fallback) ?? id;
         const entry = records?.get(id);
@@ -643,28 +715,41 @@ export function createSync(settings, signal) {
         }
     }
 
-    function write(key, raw, firstView = false) {
+    function record(id, spot, firstView, online, defer = false) {
+        const instant = now();
+        const previous = cache.get(id)?.time ?? 0;
+        const time = previous > instant + FUTURE_MS ? instant : Math.max(instant, previous + 1);
+        const entry = { spot, time: firstView ? FIRST_VIEW : time };
+        remember(id, entry, defer);
+        if (!online) return entry.time;
+        if (firstView || clockKnown) calibrated.add(entry);
+        pending.set(id, entry);
+        if (pending.size > MAX_SPOTS) {
+            for (const key of pending.keys()) if (!cache.has(key)) pending.delete(key);
+        }
+        return entry.time;
+    }
+
+    // 同一帧的通用键和备选键只核对一次本机缓存，最后一起安排保存。
+    // 共享只读位置，向外返回时由 position 复制。时间、校时和待传状态仍各自独立。
+    function write(key, raw, firstView = false, variant = null) {
         if (!enabled() || !key) return;
         reconcile();
         if (resetting()) return;
         opening = null;
         const spot = position(raw);
         if (!spot) return;
-        const id = hash(key);
-        if (firstView && cache.has(id)) return;
-        const instant = now();
-        const previous = cache.get(id)?.time ?? 0;
-        const time = previous > instant + FUTURE_MS ? instant : Math.max(instant, previous + 1);
-        const entry = { spot, time: firstView ? FIRST_VIEW : time };
-        remember(id, entry);
-        if (!linked()) return pending.clear();
-        if (firstView || clockKnown) calibrated.add(entry);
-        pending.set(id, entry);
-        if (pending.size > MAX_SPOTS) {
-            for (const key of pending.keys()) if (!cache.has(key)) pending.delete(key);
-        }
-        clearTimeout(saveTimer);
-        saveTimer = setTimeout(flush, SAVE_DELAY);
+        const id = positionId(key);
+        if (firstView && cache.has(id)) return cache.get(id).time;
+        const alternate = !firstView && variant && variant !== key ? positionId(variant) : null;
+        const online = linked();
+        const time = record(id, spot, firstView, online, Boolean(alternate));
+        if (alternate) record(alternate, spot, false, online);
+        if (online) {
+            clearTimeout(saveTimer);
+            saveTimer = setTimeout(flush, SAVE_DELAY);
+        } else pending.clear();
+        return time;
     }
 
     function matchesSource(id, entry, rows) {

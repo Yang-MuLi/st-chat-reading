@@ -39,8 +39,10 @@ export function guardSwipes(chat, settings, signal) {
         const last = latest(chat);
         const block = last?.querySelector('.mes_block');
         if (!settings.explicit || !block || !canGenerate(c) || Number(last.getAttribute('mesid')) !== c.chat.length - 1) {
+            disarmSpace();
             button.remove();
         } else if (button.parentElement !== block) {
+            disarmSpace();
             block.append(button);
         }
     }
@@ -96,18 +98,47 @@ export function guardSwipes(chat, settings, signal) {
         }
     }, capture);
 
-    // 聚焦后继续往上翻，按钮可能已在画面外。Enter 在按下时激活，空格在
-    // 松开时激活，两种时机都要检查。辅助技术直接发来的 click 不经过这里。
-    function guardActivation(event) {
-        if (event.key !== 'Enter' && event.key !== ' ') return;
+    // 在画面外取消过一次空格松手，浏览器仍可能保留按钮的按下状态。
+    // 只认这一次完整的可见按键。辅助技术直接发来的 click 不经过这里。
+    let spaceArmed = false;
+    function visible() {
         const box = button.getBoundingClientRect();
         const top = chat.getBoundingClientRect().top + chat.clientTop;
-        // 只露出几像素边框也看不到按钮文字。
+        // 只露出几像素边框时仍然看不到按钮文字。
         const center = box.top + box.height / 2;
-        if (!box.height || center < Math.max(0, top) || center >= Math.min(innerHeight, top + chat.clientHeight)) event.preventDefault();
+        return box.height > 0 && center >= Math.max(0, top) && center < Math.min(innerHeight, top + chat.clientHeight);
+    }
+    function disarmSpace() {
+        if (!spaceArmed) return;
+        spaceArmed = false;
+        chat.removeEventListener('scroll', checkSpace);
+        window.removeEventListener('resize', checkSpace);
+    }
+    function checkSpace() {
+        if (!visible()) disarmSpace();
+    }
+    function guardActivation(event) {
+        if (!event.isTrusted || (event.key !== 'Enter' && event.key !== ' ')) return;
+        if (event.repeat) return event.preventDefault();
+        const down = event.type === 'keydown';
+        if (!down) {
+            if (event.key === 'Enter') return;
+            if (!spaceArmed) return event.preventDefault();
+        }
+        disarmSpace();
+        if (event.defaultPrevented || document.hidden || !visible()) return event.preventDefault();
+        if (down && event.key === ' ') {
+            // 只在按住空格时跟踪可见性，平时滚动无需测量按钮。
+            spaceArmed = true;
+            chat.addEventListener('scroll', checkSpace, { signal, passive: true });
+            window.addEventListener('resize', checkSpace, { signal, passive: true });
+        }
     }
     button.addEventListener('keydown', guardActivation, { signal });
     button.addEventListener('keyup', guardActivation, { signal });
+    button.addEventListener('blur', disarmSpace, { signal });
+    window.addEventListener('blur', disarmSpace, { signal });
+    document.addEventListener('visibilitychange', disarmSpace, { signal });
 
     let busy = false;
     button.addEventListener('click', async event => {

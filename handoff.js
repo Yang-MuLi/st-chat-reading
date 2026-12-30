@@ -22,7 +22,8 @@ export function metadataStamp(c) {
 export function exactMatch(spot, list) {
     const actual = identify(spot, list);
     return actual && spot.stamp === actual.stamp && spot.mark === actual.mark && spot.swipe === actual.swipe
-        && (spot.branch == null || spot.branch === actual.branch);
+        && (spot.branch == null || spot.branch === actual.branch)
+        && (spot.textHint == null || spot.textHint === actual.textHint);
 }
 
 // 对有备选、附件、表格或其他扩展数据的消息也做完整核对。原生渲染会补默认的单个备选。
