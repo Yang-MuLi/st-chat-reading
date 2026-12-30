@@ -1,30 +1,74 @@
 import { blockKey, conversation, crossing, identify, latest, lineDelta, linePosition, matchSpot, messageAt, resolveBlock, visibleLine } from './anchors.js';
 
 const MAX_WAIT = 6000;
+const FRAME_WAIT = 1500;
 const BATCH = 48;
 const LOCAL_STYLES = /\/(?:style|st-tailwind|toggle-dependent|mobile-styles|user|fontawesome\.min|solid\.min|bright\.min|guards)\.css$/;
+const UNSAFE_CSS = /^@import|(?:url|image-set)\s*\(|:host/i;
 const TEXT_TAGS = /^(?:div|span|p|br|hr|a|i|b|em|strong|u|s|small|q|sub|sup|code|pre|blockquote|h[1-6]|ol|ul|li|dl|dt|dd|table|thead|tbody|tfoot|tr|td|th|caption|details|summary|mark|ruby|rt|rp|del|ins|kbd|wbr|section|article|figure|figcaption|font)$/;
 const DISPLAY_ATTRS = /^(?:class|id|hidden|open|dir|lang|start|colspan|rowspan|is_user|is_system|ch_name|bookmark_link|data-has-content|data-state|data-media-display|data-reasoning-state)$/;
 const DISPLAY_STYLES = ['display', 'visibility', 'opacity', 'color', 'width', 'height', 'maxWidth', 'maxHeight'];
+
+const rewriteCss = css => css.replace(/#chat(?![\w-])/g, '#st-cr-quiet-list').replace(/(?<![\w.-])img\b/g, 'canvas');
+
+function safeDecls(style) {
+    if (!style?.cssText) return '';
+    if (!UNSAFE_CSS.test(style.cssText)) return style.cssText;
+    const parts = [];
+    for (let i = 0; i < style.length; i++) {
+        const name = style[i];
+        const value = style.getPropertyValue(name);
+        if (!value || UNSAFE_CSS.test(value)) continue;
+        const priority = style.getPropertyPriority(name);
+        parts.push(`${name}: ${value}${priority ? ' !' + priority : ''};`);
+    }
+    return parts.join(' ');
+}
 
 // 表格会在整个 document 里找 .last_mes 和表格 ID。影子树保留原生滚动，
 // 又让任何查询真实消息的扩展都看不见旧楼层。只复用已加载的样式规则。
 function viewStyles() {
     const sheet = new CSSStyleSheet();
     const rules = [];
+    function collect(rule, out) {
+        if (rule.styleSheet?.href?.endsWith('/guards.css')) return include(rule.styleSheet);
+        const header = rule.selectorText ?? (rule.conditionText != null ? rule.cssText.slice(0, rule.cssText.indexOf('{')).trim() : null);
+        if (!header) return;
+        const css = rule.cssText;
+        if (!UNSAFE_CSS.test(css)) return out.push(rewriteCss(css));
+        // 主题规则常把颜色、字号和少量图标混在同一个嵌套块或声明块里。
+        // 仅过滤含 url()/image-set()/@import/:host 的声明和子规则，保留其余配色与排版。
+        if (!rule.cssRules?.length) {
+            if (!rule.selectorText) return;
+            const decls = safeDecls(rule.style);
+            if (decls) out.push(`${rewriteCss(header)} { ${decls} }`);
+            return;
+        }
+        const inner = [];
+        if (rule.selectorText) {
+            const decls = safeDecls(rule.style);
+            if (decls) inner.push(decls);
+        }
+        for (const child of rule.cssRules) collect(child, inner);
+        if (inner.length) out.push(`${rewriteCss(header)} {\n${inner.join('\n')}\n}`);
+    }
     function include(style) {
-        if (style?.disabled || !style?.href) return;
-        const url = new URL(style.href);
-        if (url.origin !== location.origin || !LOCAL_STYLES.test(url.pathname)) return;
-        for (const rule of style.cssRules) {
-            if (rule.styleSheet?.href?.endsWith('/guards.css')) include(rule.styleSheet);
-            if (!rule.selectorText && !rule.media?.mediaText) continue;
-            const css = rule.cssText;
-            if (/^@import|(?:url|image-set)\s*\(|:host/i.test(css)) continue;
-            rules.push(css.replace(/#chat(?![\w-])/g, '#st-cr-quiet-list').replace(/(?<![\w.-])img\b/g, 'canvas'));
+        if (style?.disabled) return;
+        const isTheme = !style.href && style.ownerNode?.id === 'custom-style';
+        if (!isTheme) {
+            if (!style.href) return;
+            const url = new URL(style.href);
+            if (url.origin !== location.origin || !LOCAL_STYLES.test(url.pathname)) return;
+        }
+        try {
+            for (const rule of style.cssRules) collect(rule, rules);
+        } catch {
+            // 跨域或尚未就绪的样式表不阻断静默画面。
         }
     }
     for (const style of document.styleSheets) include(style);
+    // 兜底酒馆助手等外部扩展用 Tailwind hidden! 类隐藏的原始代码块，避免静默画面露出源码。
+    rules.push('.hidden\\! { display: none !important; }');
     rules.push('* { animation: none !important; transition: none !important; pointer-events: none !important; }');
     sheet.replaceSync(rules.join('\n'));
     return sheet;
@@ -55,11 +99,26 @@ function watchMedia(chat) {
             });
         }
     });
+    const isWidget = node => node.localName.includes('-') && node.localName !== 'tablestatus';
     function inspect(node) {
         if (!(node instanceof HTMLElement) || !node.isConnected) return;
         const selector = 'iframe, video, audio, canvas';
-        if (node.matches(selector)) resize.observe(node);
-        else if (node.firstElementChild) for (const child of node.querySelectorAll(selector)) resize.observe(child);
+        if (node.matches(selector) || isWidget(node)) resize.observe(node);
+        else if (node.firstElementChild) {
+            for (const child of node.querySelectorAll(selector)) resize.observe(child);
+            // 仅顺手观察直接挂在消息块里的自定义组件（如内嵌控制栏），不深扫整棵正文树。
+            const blocks = node.classList.contains('mes')
+                ? [node.querySelector(':scope > .mes_block')]
+                : node.classList.contains('mes_block')
+                    ? [node]
+                    : node.querySelectorAll(':scope > .mes > .mes_block');
+            for (const block of blocks) {
+                if (!block) continue;
+                for (let child = block.firstElementChild; child; child = child.nextElementSibling) {
+                    if (isWidget(child)) resize.observe(child);
+                }
+            }
+        }
     }
     const added = new MutationObserver(records => {
         // 整页装回时只查一次媒体，避免在几千条楼层上分别创建空的 NodeList。
@@ -217,6 +276,39 @@ function holdImage(image, box, held, intrinsic) {
     }
 }
 
+// 重载后酒馆助手在 CHAT_LOADED 才异步挂载前端 iframe，首帧会先按默认 150px 渲染。
+// 在 iframe 尚未自行写入高度前临时沿用旧高度，避免折叠栏和面板来回跳动。
+function holdFrame(iframe, height, held) {
+    if (!iframe || iframe.style.height || !height) return;
+    iframe.style.height = height;
+    let settled = false;
+    const observer = new MutationObserver(() => {
+        if (iframe.style.height !== height) release(false);
+    });
+    observer.observe(iframe, { attributes: true, attributeFilter: ['style'] });
+    const onLoad = () => {
+        settled = true;
+        // 正常加载后交由 iframe 内部的自适应高度脚本接管，不再回撤已匹配的高度。
+        clearTimeout(timer);
+        timer = setTimeout(() => release(false), 180);
+    };
+    const onError = () => release(true);
+    let timer = setTimeout(() => release(!settled), FRAME_WAIT);
+    iframe.addEventListener('load', onLoad, { once: true });
+    iframe.addEventListener('error', onError, { once: true });
+    const clear = () => release(!settled);
+    held.set(iframe, clear);
+    function release(revert) {
+        if (held.get(iframe) !== clear) return;
+        held.delete(iframe);
+        observer.disconnect();
+        clearTimeout(timer);
+        iframe.removeEventListener('load', onLoad);
+        iframe.removeEventListener('error', onError);
+        if (revert && iframe.style.height === height) iframe.style.height = '';
+    }
+}
+
 function makeView(chat, rows, { sheet, spot, selection, barStyle, progress, boxes, items, carried, oldCount, table }) {
     const host = document.createElement('div');
     host.dataset.stcrQuiet = '';
@@ -237,15 +329,25 @@ function makeView(chat, rows, { sheet, spot, selection, barStyle, progress, boxe
     list.id = 'st-cr-quiet-list';
     list.className = chat.className;
     list.dataset.showHiddenReasoning = chat.dataset.showHiddenReasoning ?? 'false';
+    let container = body;
+    if (chat.parentElement?.id === 'sheld') {
+        const sheld = document.createElement('div');
+        sheld.id = 'sheld';
+        sheld.className = chat.parentElement.className;
+        sheld.style.setProperty('display', 'contents', 'important');
+        body.append(sheld);
+        container = sheld;
+    }
     for (const element of [body, list]) element.style.setProperty('display', 'contents', 'important');
     shadow.append(body);
-    body.append(list);
+    container.append(list);
 
     // 不重新连接脚本、iframe、自定义元素或原有事件处理器。图片只画已解码的
     // 像素，不复制 src、重播媒体或下载资源。大图限制临时像素用量。
     let pixels = 4_000_000;
     const images = [];
     const pictures = [];
+    const frames = [];
     const expanded = new Set();
     const originals = new WeakMap();
     const range = selection?.range;
@@ -266,11 +368,23 @@ function makeView(chat, rows, { sheet, spot, selection, barStyle, progress, boxe
         if (!(source instanceof HTMLElement)) return;
         // 上一轮的真实表格还没回来。只接手我们自己留的那一个占位，仍按白名单复制。
         if (source === table?.gap) return copy(table.prior, parent);
+        // 酒馆助手用外部样式类 hidden! 隐藏已渲染成 iframe 的原始代码块和折叠按钮，
+        // 直接跳过它们，既避免静默画面露出源码，也省去克隆大段 HTML 文本的开销。
+        if ((source.classList.contains('hidden!') || source.classList.contains('displayNone'))
+            && (!range || (!source.contains(range.start) && !source.contains(range.end)))) return;
         const image = source instanceof HTMLImageElement;
         const tag = source.localName === 'tablestatus' ? 'span' : source.localName;
         if (!image && !TEXT_TAGS.test(tag) && !source.matches('button.st-cr-new-swipe')) {
             const box = boxes?.get(source);
             if (!box) return;
+            if (tag === 'iframe' && source.parentElement?.classList.contains('TH-render')) {
+                const row = source.closest('.mes[mesid]');
+                const text = source.closest('.mes_text');
+                if (row && text) {
+                    const slot = Array.prototype.indexOf.call(text.querySelectorAll('.TH-render'), source.parentElement);
+                    if (slot >= 0) frames.push({ row, slot, height: box.height });
+                }
+            }
             const gap = document.createElement('span');
             gap.dataset.stcrQuietMedia = tag;
             Object.assign(gap.style, box, { visibility: 'hidden', overflow: 'hidden', boxSizing: 'border-box', flex: 'none' });
@@ -405,6 +519,48 @@ function makeView(chat, rows, { sheet, spot, selection, barStyle, progress, boxe
         }
     }
 
+    function reserveFrames(held, watches) {
+        if (!frames.length) return;
+        const byText = new Map();
+        const matched = new Map();
+        for (const { row, slot, height } of frames) {
+            if (!matched.has(row)) {
+                const position = matchRow(row);
+                matched.set(row, position && messageAt(chat, position.id)?.querySelector('.mes_text'));
+            }
+            const text = matched.get(row);
+            if (!text) continue;
+            let slots = byText.get(text);
+            if (!slots) byText.set(text, slots = new Map());
+            slots.set(slot, height);
+        }
+        for (const [text, slots] of byText) {
+            let obs, timer;
+            function done() {
+                clearTimeout(timer);
+                obs?.disconnect();
+                watches.delete(done);
+            }
+            const apply = () => {
+                const renders = text.querySelectorAll('.TH-render');
+                for (let i = 0; i < renders.length; i++) {
+                    const height = slots.get(i);
+                    if (!height) continue;
+                    const iframe = renders[i].querySelector(':scope > iframe');
+                    if (!iframe) continue;
+                    slots.delete(i);
+                    holdFrame(iframe, height, held);
+                }
+                if (!slots.size || !text.isConnected) done();
+            };
+            obs = new MutationObserver(apply);
+            timer = setTimeout(done, FRAME_WAIT);
+            watches.add(done);
+            obs.observe(text, { childList: true, subtree: true });
+            apply();
+        }
+    }
+
     // 中途插入楼层时，按旧编号计算的距离可能少展开几条历史。
     function earlier() {
         if (!row) return 0;
@@ -479,7 +635,7 @@ function makeView(chat, rows, { sheet, spot, selection, barStyle, progress, boxe
         const matched = matchRow(originals.get(line.row), target);
         return matched && messageAt(chat, matched.id) ? matched : null;
     }
-    return { host, align, extend, paint, earlier, reopen, capture, reserveImages, reading: () => readingLine(list, chat.getBoundingClientRect().top + chat.clientTop) };
+    return { host, align, extend, paint, earlier, reopen, capture, reserveImages, reserveFrames, reading: () => readingLine(list, chat.getBoundingClientRect().top + chat.clientTop) };
 }
 
 // 表格扩展在 CHAT_CHANGED 之后异步补上折叠栏。它回来前沿用同样高度，
@@ -548,11 +704,13 @@ function restoreSelection(chat, selectionMark) {
  * @param {AbortSignal} signal 扩展生命周期
  */
 export function createQuiet(chat, settings, signal) {
-    let core, user, key, sheet, pending, selection, spot, bridge, barStyle;
+    let core, user, key, sheet, customCss, pending, selection, spot, bridge, barStyle;
     let motion, media, movedSpot, tableExpired;
     const measured = new WeakSet();
     const items = new WeakMap();
     const heldImages = new Map();
+    const heldFrames = new Map();
+    const frameWatches = new Set();
     let top = chat.scrollTop;
     let progress = 0;
     let delta = 0;
@@ -594,6 +752,8 @@ export function createQuiet(chat, settings, signal) {
     function stop() {
         finish();
         for (const clear of heldImages.values()) clear();
+        for (const stopWatch of frameWatches) stopWatch();
+        for (const clear of heldFrames.values()) clear();
         bridge?.remove();
         if (!settings.silent || signal.aborted) {
             media?.stop();
@@ -677,6 +837,7 @@ export function createQuiet(chat, settings, signal) {
         const target = pending.moved ? pending.capture() : null;
         pending.reopen();
         pending.reserveImages(heldImages);
+        pending.reserveFrames(heldFrames, frameWatches);
         bridge?.remove();
         bridge = bridgeTable(chat, pending.host, sheet, endBridge, pending.barUntil);
         pending.host.remove();
@@ -717,8 +878,15 @@ export function createQuiet(chat, settings, signal) {
                 if (intrinsic) (carried ??= new WeakMap()).set(image, intrinsic);
             }
         }
-        if (!chat.childElementCount) media?.clear();
-        else if (settings.silent) {
+        if (heldFrames.size && records.some(record => record.removedNodes.length)) {
+            for (const [iframe, clear] of heldFrames) {
+                if (!chat.contains(iframe)) clear();
+            }
+        }
+        if (!chat.childElementCount) {
+            for (const stopWatch of frameWatches) stopWatch();
+            media?.clear();
+        } else if (settings.silent) {
             const messages = SillyTavern.getContext().chat;
             for (const record of records) rememberRows(record.addedNodes, messages);
         }
@@ -746,7 +914,11 @@ export function createQuiet(chat, settings, signal) {
                 if (index >= 0) rows.splice(index, 1);
                 bridge.remove();
             }
-            sheet ??= viewStyles();
+            const nextCustomCss = document.getElementById('custom-style')?.textContent ?? null;
+            if (!sheet || customCss !== nextCustomCss) {
+                sheet = viewStyles();
+                customCss = nextCustomCss;
+            }
             const oldCount = Number(last.getAttribute('mesid')) + 1;
             const view = makeView(chat, rows, {
                 sheet, spot, selection, barStyle, progress: spot?.end ? 1 : progress,
@@ -778,7 +950,7 @@ export function createQuiet(chat, settings, signal) {
         else stop();
         const next = session();
         if (next !== key) {
-            sheet = spot = barStyle = null;
+            sheet = customCss = spot = barStyle = null;
             progress = 0;
             top = chat.scrollTop;
         }
