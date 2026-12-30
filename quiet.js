@@ -1,28 +1,61 @@
 import { blockKey, conversation, crossing, identify, latest, lineDelta, linePosition, matchSpot, messageAt, resolveBlock, visibleLine } from './anchors.js';
 
 const MAX_WAIT = 6000;
-const FRAME_WAIT = 1500;
+const FRAME_WAIT = 2200;
+const FRAME_SETTLE = 260;
+const FRAME_MAX_NODES = 600;
+const FRAME_MAX_CSS = 200_000;
+const FRAME_MAX_IMG = 512;
 const BATCH = 48;
 const LOCAL_STYLES = /\/(?:style|st-tailwind|toggle-dependent|mobile-styles|user|fontawesome\.min|solid\.min|bright\.min|guards)\.css$/;
-const UNSAFE_CSS = /^@import|(?:url|image-set)\s*\(|:host/i;
+const UNSAFE_CSS = /^@import|image-set\s*\(|:host/i;
+// 仅放行样式中内联的 base64 静态图片数据（如主题图标遮罩），不产生任何网络请求或脚本执行。
+const SAFE_DATA_URL = /url\(\s*(?:"data:image\/(?:svg\+xml|png|jpe?g|webp|gif|avif);base64,[A-Za-z0-9+/=\s]+"|'data:image\/(?:svg\+xml|png|jpe?g|webp|gif|avif);base64,[A-Za-z0-9+/=\s]+'|data:image\/(?:svg\+xml|png|jpe?g|webp|gif|avif);base64,[A-Za-z0-9+/=]+)\s*\)/gi;
 const TEXT_TAGS = /^(?:div|span|p|br|hr|a|i|b|em|strong|u|s|small|q|sub|sup|code|pre|blockquote|h[1-6]|ol|ul|li|dl|dt|dd|table|thead|tbody|tfoot|tr|td|th|caption|details|summary|mark|ruby|rt|rp|del|ins|kbd|wbr|section|article|figure|figcaption|font)$/;
+const FRAME_TAGS = /^(?:div|span|p|br|hr|a|i|b|em|strong|u|s|small|q|sub|sup|code|pre|blockquote|h[1-6]|ol|ul|li|dl|dt|dd|table|thead|tbody|tfoot|tr|td|th|caption|details|summary|mark|ruby|rt|rp|del|ins|kbd|wbr|section|article|aside|nav|main|header|footer|figure|figcaption|font|button|label|input)$/;
 const DISPLAY_ATTRS = /^(?:class|id|hidden|open|dir|lang|start|colspan|rowspan|is_user|is_system|ch_name|bookmark_link|data-has-content|data-state|data-media-display|data-reasoning-state)$/;
+const FRAME_ATTRS = /^(?:class|id|role|hidden|open|dir|lang|start|colspan|rowspan|type|checked|disabled|aria-checked|aria-expanded|aria-pressed|aria-hidden|aria-label|data-[a-z0-9_-]+)$/i;
 const DISPLAY_STYLES = ['display', 'visibility', 'opacity', 'color', 'width', 'height', 'maxWidth', 'maxHeight'];
 
+const hasUnsafeCss = css => UNSAFE_CSS.test(css) || (/url\s*\(/i.test(css) && /url\s*\(/i.test(css.replace(SAFE_DATA_URL, '')));
 const rewriteCss = css => css.replace(/#chat(?![\w-])/g, '#st-cr-quiet-list').replace(/(?<![\w.-])img\b/g, 'canvas');
+const rewriteFrameCss = css => css
+    .replace(/:root(?![\w-])/g, '.st-cr-frame-root')
+    .replace(/(?<![\w.#-])html(?![\w-])/gi, '.st-cr-frame-root')
+    .replace(/(?<![\w.#-])body(?![\w-])/gi, '.st-cr-frame-body')
+    .replace(/(?<![\w.-])img\b/g, 'canvas');
 
 function safeDecls(style) {
     if (!style?.cssText) return '';
-    if (!UNSAFE_CSS.test(style.cssText)) return style.cssText;
+    if (!hasUnsafeCss(style.cssText)) return style.cssText;
     const parts = [];
     for (let i = 0; i < style.length; i++) {
         const name = style[i];
         const value = style.getPropertyValue(name);
-        if (!value || UNSAFE_CSS.test(value)) continue;
+        if (!value || hasUnsafeCss(value)) continue;
         const priority = style.getPropertyPriority(name);
         parts.push(`${name}: ${value}${priority ? ' !' + priority : ''};`);
     }
     return parts.join(' ');
+}
+
+function collectRules(rule, out, rewrite, onImport) {
+    if (onImport && onImport(rule)) return;
+    const header = rule.selectorText ?? (rule.conditionText != null ? rule.cssText.slice(0, rule.cssText.indexOf('{')).trim() : null);
+    if (!header) return;
+    if (!rule.cssRules?.length) {
+        if (!rule.selectorText) return;
+        const decls = safeDecls(rule.style);
+        if (decls) out.push(`${rewrite(header)} { ${decls} }`);
+        return;
+    }
+    const inner = [];
+    if (rule.selectorText) {
+        const decls = safeDecls(rule.style);
+        if (decls) inner.push(decls);
+    }
+    for (const child of rule.cssRules) collectRules(child, inner, rewrite, onImport);
+    if (inner.length) out.push(`${rewrite(header)} {\n${inner.join('\n')}\n}`);
 }
 
 // 表格会在整个 document 里找 .last_mes 和表格 ID。影子树保留原生滚动，
@@ -30,28 +63,11 @@ function safeDecls(style) {
 function viewStyles() {
     const sheet = new CSSStyleSheet();
     const rules = [];
-    function collect(rule, out) {
-        if (rule.styleSheet?.href?.endsWith('/guards.css')) return include(rule.styleSheet);
-        const header = rule.selectorText ?? (rule.conditionText != null ? rule.cssText.slice(0, rule.cssText.indexOf('{')).trim() : null);
-        if (!header) return;
-        const css = rule.cssText;
-        if (!UNSAFE_CSS.test(css)) return out.push(rewriteCss(css));
-        // 主题规则常把颜色、字号和少量图标混在同一个嵌套块或声明块里。
-        // 仅过滤含 url()/image-set()/@import/:host 的声明和子规则，保留其余配色与排版。
-        if (!rule.cssRules?.length) {
-            if (!rule.selectorText) return;
-            const decls = safeDecls(rule.style);
-            if (decls) out.push(`${rewriteCss(header)} { ${decls} }`);
-            return;
-        }
-        const inner = [];
-        if (rule.selectorText) {
-            const decls = safeDecls(rule.style);
-            if (decls) inner.push(decls);
-        }
-        for (const child of rule.cssRules) collect(child, inner);
-        if (inner.length) out.push(`${rewriteCss(header)} {\n${inner.join('\n')}\n}`);
-    }
+    const onImport = rule => {
+        if (!rule.styleSheet?.href?.endsWith('/guards.css')) return false;
+        include(rule.styleSheet);
+        return true;
+    };
     function include(style) {
         if (style?.disabled) return;
         const isTheme = !style.href && style.ownerNode?.id === 'custom-style';
@@ -61,7 +77,7 @@ function viewStyles() {
             if (url.origin !== location.origin || !LOCAL_STYLES.test(url.pathname)) return;
         }
         try {
-            for (const rule of style.cssRules) collect(rule, rules);
+            for (const rule of style.cssRules) collectRules(rule, rules, rewriteCss, onImport);
         } catch {
             // 跨域或尚未就绪的样式表不阻断静默画面。
         }
@@ -74,14 +90,195 @@ function viewStyles() {
     return sheet;
 }
 
+// 为同源 srcdoc 前端卡片生成纯静态视觉快照：不保留脚本、事件处理器、外部链接或嵌套框架，
+// 图片只绘制已解码像素到画布，用于重载期间无缝衔接折叠栏与面板画面。
+function snapshotFrame(iframe) {
+    if (!iframe?.isConnected || !iframe.hasAttribute('srcdoc') || !iframe.parentElement?.classList.contains('TH-render')) return null;
+    try {
+        const doc = iframe.contentDocument;
+        if (!doc?.body || doc.readyState !== 'complete' || !doc.body.childElementCount) return null;
+        const rules = [];
+        let cssSize = 0;
+        const pullSheet = style => {
+            if (!style || style.disabled) return;
+            try {
+                for (const rule of style.cssRules) {
+                    const before = rules.length;
+                    collectRules(rule, rules, rewriteFrameCss);
+                    for (let i = before; i < rules.length; i++) cssSize += rules[i].length;
+                    if (cssSize > FRAME_MAX_CSS) return;
+                }
+            } catch {
+                // 跨域样式表（如外链字体图标）跳过即可，不触发网络请求。
+            }
+        };
+        for (const style of doc.styleSheets) {
+            pullSheet(style);
+            if (cssSize > FRAME_MAX_CSS) return null;
+        }
+        if (doc.adoptedStyleSheets) {
+            for (const style of doc.adoptedStyleSheets) {
+                pullSheet(style);
+                if (cssSize > FRAME_MAX_CSS) return null;
+            }
+        }
+        rules.push('* { animation: none !important; transition: none !important; pointer-events: none !important; }');
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(rules.join('\n'));
+
+        const root = document.createElement('div');
+        root.className = 'st-cr-frame-root';
+        copyFrameAttrs(doc.documentElement, root);
+        const body = document.createElement('div');
+        body.className = 'st-cr-frame-body';
+        copyFrameAttrs(doc.body, body);
+        root.append(body);
+
+        let nodes = 0;
+        const canvases = [];
+        function cloneNodeSafe(source, parent) {
+            if (nodes > FRAME_MAX_NODES) return;
+            if (source.nodeType === Node.TEXT_NODE) return parent.append(source.data);
+            if (source.nodeType !== Node.ELEMENT_NODE) return;
+            const tag = source.localName;
+            if (tag === 'img') {
+                if (++nodes > FRAME_MAX_NODES) return;
+                const canvas = document.createElement('canvas');
+                canvas.dataset.stcrSnapImg = '';
+                copyFrameAttrs(source, canvas);
+                if (source.complete && source.naturalWidth && source.naturalHeight) {
+                    const scale = Math.min(1, FRAME_MAX_IMG / Math.max(source.naturalWidth, source.naturalHeight));
+                    canvas.width = Math.max(1, Math.round(source.naturalWidth * scale));
+                    canvas.height = Math.max(1, Math.round(source.naturalHeight * scale));
+                    canvas.getContext('2d')?.drawImage(source, 0, 0, canvas.width, canvas.height);
+                }
+                canvases.push(canvas);
+                parent.append(canvas);
+                return;
+            }
+            if (!FRAME_TAGS.test(tag)) return;
+            if (++nodes > FRAME_MAX_NODES) return;
+            const el = document.createElement(tag);
+            copyFrameAttrs(source, el);
+            if (tag === 'input') {
+                if (source.checked) el.setAttribute('checked', '');
+                if (source.value && source.type !== 'password') el.setAttribute('value', source.value);
+            }
+            parent.append(el);
+            for (let child = source.firstChild; child; child = child.nextSibling) cloneNodeSafe(child, el);
+        }
+        for (let child = doc.body.firstChild; child; child = child.nextSibling) cloneNodeSafe(child, body);
+        if (nodes > FRAME_MAX_NODES) return null;
+        return { sheet, root, canvases };
+    } catch {
+        return null;
+    }
+}
+
+function copyFrameAttrs(source, target) {
+    if (!source?.hasAttributes?.()) return;
+    const attrs = source.attributes;
+    for (let i = 0; i < attrs.length; i++) {
+        const { name, value } = attrs[i];
+        if (name === 'class') {
+            if (value) target.className = target.className ? `${target.className} ${value}` : value;
+        } else if (name === 'style') {
+            const decls = safeDecls(source.style);
+            if (decls) target.setAttribute('style', decls);
+        } else if (FRAME_ATTRS.test(name)) {
+            target.setAttribute(name, value);
+        }
+    }
+}
+
+function buildFrameCover(snap, box) {
+    const cover = document.createElement('div');
+    cover.dataset.stcrQuietFrame = '';
+    cover.inert = true;
+    cover.setAttribute('aria-hidden', 'true');
+    Object.assign(cover.style, {
+        width: box?.width || '100%', height: box?.height || '0px',
+        display: box?.display || 'block', margin: box?.margin || '0',
+        verticalAlign: box?.verticalAlign || '', cssFloat: box?.cssFloat || '',
+        overflow: 'hidden', boxSizing: 'border-box', flex: 'none',
+        contain: 'layout paint', pointerEvents: 'none',
+    });
+    if (snap) {
+        const shadow = cover.attachShadow({ mode: 'open' });
+        shadow.adoptedStyleSheets = [snap.sheet];
+        const clone = snap.root.cloneNode(true);
+        if (snap.canvases.length) {
+            const dst = clone.querySelectorAll('canvas[data-stcr-snap-img]');
+            for (let i = 0; i < snap.canvases.length; i++) {
+                const src = snap.canvases[i];
+                const out = dst[i];
+                if (!out) break;
+                out.width = src.width;
+                out.height = src.height;
+                out.getContext('2d')?.drawImage(src, 0, 0);
+            }
+        }
+        shadow.append(clone);
+    }
+    return cover;
+}
+
 // 被移除后 iframe 等元素已量不到尺寸。只观察聊天里实际插入的媒体，
-// 仅记布局，不读取子文档或像素。流式追加的文本不需要重新搜索整条聊天。
+// 对普通媒体仅记布局；对同源 srcdoc 前端卡片额外缓存纯静态快照。
 function watchMedia(chat) {
     const boxes = new WeakMap();
+    const snaps = new WeakMap();
+    const frameCleanups = new Map();
+    function scheduleSnap(iframe, delay = 180) {
+        const state = frameCleanups.get(iframe);
+        if (!state) return;
+        clearTimeout(state.timer);
+        state.timer = setTimeout(() => {
+            if (!chat.contains(iframe)) return untrackFrame(iframe);
+            const snap = snapshotFrame(iframe);
+            if (snap) snaps.set(iframe, snap);
+        }, delay);
+    }
+    function untrackFrame(iframe) {
+        const state = frameCleanups.get(iframe);
+        if (!state) return;
+        frameCleanups.delete(iframe);
+        clearTimeout(state.timer);
+        iframe.removeEventListener('load', state.onLoad);
+        state.attrObs.disconnect();
+        state.docObs?.disconnect();
+    }
+    function trackFrame(iframe) {
+        if (frameCleanups.has(iframe) || !iframe.hasAttribute('srcdoc') || !iframe.parentElement?.classList.contains('TH-render')) return;
+        const state = { timer: null, docObs: null };
+        const attachDoc = () => {
+            state.docObs?.disconnect();
+            state.docObs = null;
+            try {
+                const doc = iframe.contentDocument;
+                if (!doc?.documentElement) return;
+                state.docObs = new MutationObserver(() => scheduleSnap(iframe, 160));
+                state.docObs.observe(doc.documentElement, { childList: true, subtree: true, attributes: true });
+            } catch {
+                // 跨域或已卸载的文档不观察。
+            }
+        };
+        state.onLoad = () => {
+            attachDoc();
+            scheduleSnap(iframe, 200);
+        };
+        state.attrObs = new MutationObserver(() => scheduleSnap(iframe, 120));
+        state.attrObs.observe(iframe, { attributes: true, attributeFilter: ['data-moonbell-oracle', 'style'] });
+        iframe.addEventListener('load', state.onLoad);
+        frameCleanups.set(iframe, state);
+        attachDoc();
+        if (iframe.contentDocument?.readyState === 'complete') scheduleSnap(iframe, 60);
+    }
     const resize = new ResizeObserver(entries => {
         for (const { target, borderBoxSize } of entries) {
             if (!chat.contains(target)) {
                 resize.unobserve(target);
+                untrackFrame(target);
                 continue;
             }
             const box = borderBoxSize?.[0];
@@ -97,15 +294,20 @@ function watchMedia(chat) {
                 display: style.display.startsWith('inline') ? 'inline-block' : 'block',
                 margin: style.margin, verticalAlign: style.verticalAlign, cssFloat: style.cssFloat,
             });
+            if (frameCleanups.has(target)) scheduleSnap(target, 160);
         }
     });
     const isWidget = node => node.localName.includes('-') && node.localName !== 'tablestatus';
+    function observeTarget(node) {
+        resize.observe(node);
+        if (node.localName === 'iframe') trackFrame(node);
+    }
     function inspect(node) {
         if (!(node instanceof HTMLElement) || !node.isConnected) return;
         const selector = 'iframe, video, audio, canvas';
-        if (node.matches(selector) || isWidget(node)) resize.observe(node);
+        if (node.matches(selector) || isWidget(node)) observeTarget(node);
         else if (node.firstElementChild) {
-            for (const child of node.querySelectorAll(selector)) resize.observe(child);
+            for (const child of node.querySelectorAll(selector)) observeTarget(child);
             // 仅顺手观察直接挂在消息块里的自定义组件（如内嵌控制栏），不深扫整棵正文树。
             const blocks = node.classList.contains('mes')
                 ? [node.querySelector(':scope > .mes_block')]
@@ -137,7 +339,12 @@ function watchMedia(chat) {
     });
     added.observe(chat, { childList: true, subtree: true });
     inspect(chat);
-    return { boxes, clear: () => resize.disconnect(), stop() { added.disconnect(); resize.disconnect(); } };
+    const clearFrames = () => { for (const iframe of [...frameCleanups.keys()]) untrackFrame(iframe); };
+    return {
+        boxes, snaps,
+        clear() { resize.disconnect(); clearFrames(); },
+        stop() { added.disconnect(); resize.disconnect(); clearFrames(); },
+    };
 }
 
 // 静态副本不可交互，点击定位取不到其中的字。仅在等待时真的滚动了才记录新行。
@@ -276,21 +483,52 @@ function holdImage(image, box, held, intrinsic) {
     }
 }
 
-// 重载后酒馆助手在 CHAT_LOADED 才异步挂载前端 iframe，首帧会先按默认 150px 渲染。
-// 在 iframe 尚未自行写入高度前临时沿用旧高度，避免折叠栏和面板来回跳动。
-function holdFrame(iframe, height, held) {
-    if (!iframe || iframe.style.height || !height) return;
-    iframe.style.height = height;
+// 重载后酒馆助手在 CHAT_LOADED 才异步挂载前端 iframe，首帧会先按默认 150px 渲染，
+// 且子文档和外挂主题样式需要数百毫秒才绘制完成。临时沿用旧高度并覆盖静态快照，
+// 等新框架加载稳定后一次性撤去遮罩，避免折叠栏和面板白屏、闪粉或跳动。
+function holdFrame(iframe, height, held, snap, cover) {
+    if (!iframe || !height) return;
+    let ownsHeight = !iframe.style.height;
+    if (ownsHeight) iframe.style.height = height;
+    const render = iframe.parentElement;
+    let positioned = false;
+    if (cover && render) {
+        if (getComputedStyle(render).position === 'static') {
+            render.style.position = 'relative';
+            positioned = true;
+        }
+        Object.assign(cover.style, {
+            position: 'absolute', inset: '0', width: '100%', height: '100%',
+            margin: '0', zIndex: '2', overflow: 'hidden', pointerEvents: 'none',
+        });
+        render.append(cover);
+    } else if (cover) {
+        cover.remove();
+        cover = null;
+    }
     let settled = false;
+    const dropCover = () => {
+        if (cover) {
+            cover.remove();
+            cover = null;
+        }
+        if (positioned && render?.style.position === 'relative') render.style.position = '';
+        positioned = false;
+        render?.removeEventListener('pointerdown', dropCover, true);
+    };
+    if (cover && render) render.addEventListener('pointerdown', dropCover, { capture: true, once: true });
     const observer = new MutationObserver(() => {
-        if (iframe.style.height !== height) release(false);
+        if (ownsHeight && iframe.style.height !== height) {
+            ownsHeight = false;
+            if (!cover) release(false);
+        }
     });
     observer.observe(iframe, { attributes: true, attributeFilter: ['style'] });
     const onLoad = () => {
         settled = true;
-        // 正常加载后交由 iframe 内部的自适应高度脚本接管，不再回撤已匹配的高度。
+        // 正常加载后交由 iframe 内部脚本与外挂主题接管，短暂稳定后撤去覆盖层。
         clearTimeout(timer);
-        timer = setTimeout(() => release(false), 180);
+        timer = setTimeout(() => release(false), cover ? FRAME_SETTLE : 180);
     };
     const onError = () => release(true);
     let timer = setTimeout(() => release(!settled), FRAME_WAIT);
@@ -305,11 +543,13 @@ function holdFrame(iframe, height, held) {
         clearTimeout(timer);
         iframe.removeEventListener('load', onLoad);
         iframe.removeEventListener('error', onError);
-        if (revert && iframe.style.height === height) iframe.style.height = '';
+        dropCover();
+        if (revert && ownsHeight && iframe.style.height === height) iframe.style.height = '';
+        if (!iframe.isConnected && snap) return snap;
     }
 }
 
-function makeView(chat, rows, { sheet, spot, selection, barStyle, progress, boxes, items, carried, oldCount, table }) {
+function makeView(chat, rows, { sheet, spot, selection, barStyle, progress, boxes, snaps, items, carried, carriedFrames, oldCount, table }) {
     const host = document.createElement('div');
     host.dataset.stcrQuiet = '';
     host.inert = true;
@@ -368,6 +608,7 @@ function makeView(chat, rows, { sheet, spot, selection, barStyle, progress, boxe
         if (!(source instanceof HTMLElement)) return;
         // 上一轮的真实表格还没回来。只接手我们自己留的那一个占位，仍按白名单复制。
         if (source === table?.gap) return copy(table.prior, parent);
+        if (source.hasAttribute('data-stcr-quiet-frame')) return;
         // 酒馆助手用外部样式类 hidden! 隐藏已渲染成 iframe 的原始代码块和折叠按钮，
         // 直接跳过它们，既避免静默画面露出源码，也省去克隆大段 HTML 文本的开销。
         if ((source.classList.contains('hidden!') || source.classList.contains('displayNone'))
@@ -377,13 +618,24 @@ function makeView(chat, rows, { sheet, spot, selection, barStyle, progress, boxe
         if (!image && !TEXT_TAGS.test(tag) && !source.matches('button.st-cr-new-swipe')) {
             const box = boxes?.get(source);
             if (!box) return;
+            let snap = null;
             if (tag === 'iframe' && source.parentElement?.classList.contains('TH-render')) {
+                snap = snaps?.get(source) ?? carriedFrames?.get(source) ?? null;
                 const row = source.closest('.mes[mesid]');
                 const text = source.closest('.mes_text');
                 if (row && text) {
-                    const slot = Array.prototype.indexOf.call(text.querySelectorAll('.TH-render'), source.parentElement);
-                    if (slot >= 0) frames.push({ row, slot, height: box.height });
+                    const render = source.parentElement;
+                    const slot = Array.prototype.indexOf.call(text.querySelectorAll('.TH-render'), render);
+                    const pre = render.querySelector(':scope > pre');
+                    const preIndex = pre ? Array.prototype.indexOf.call(text.querySelectorAll('pre'), pre) : -1;
+                    if (slot >= 0) frames.push({ row, slot, preIndex, preLen: pre?.textContent.length ?? 0, height: box.height, box, snap });
                 }
+            }
+            if (snap) {
+                const gap = buildFrameCover(snap, box);
+                gap.dataset.stcrQuietMedia = tag;
+                parent.append(gap);
+                return;
             }
             const gap = document.createElement('span');
             gap.dataset.stcrQuietMedia = tag;
@@ -523,33 +775,62 @@ function makeView(chat, rows, { sheet, spot, selection, barStyle, progress, boxe
         if (!frames.length) return;
         const byText = new Map();
         const matched = new Map();
-        for (const { row, slot, height } of frames) {
-            if (!matched.has(row)) {
-                const position = matchRow(row);
-                matched.set(row, position && messageAt(chat, position.id)?.querySelector('.mes_text'));
+        for (const info of frames) {
+            if (!matched.has(info.row)) {
+                const position = matchRow(info.row);
+                matched.set(info.row, position && messageAt(chat, position.id)?.querySelector('.mes_text'));
             }
-            const text = matched.get(row);
+            const text = matched.get(info.row);
             if (!text) continue;
             let slots = byText.get(text);
             if (!slots) byText.set(text, slots = new Map());
-            slots.set(slot, height);
+            slots.set(info.slot, { ...info, pre: null, prevDisplay: '', prevPriority: '', cover: null });
         }
         for (const [text, slots] of byText) {
             let obs, timer;
+            const restorePre = entry => {
+                if (!entry.pre) return;
+                if (entry.prevDisplay) entry.pre.style.setProperty('display', entry.prevDisplay, entry.prevPriority);
+                else entry.pre.style.removeProperty('display');
+                entry.pre = null;
+            };
+            // CHAT_CHANGED 早于 CHAT_LOADED，这几十到上百毫秒内原始 HTML 代码块尚未被酒馆助手折叠。
+            // 同步先用静态快照顶替该代码块，既阻止源码闪屏与页面暴涨，也让阅读定位按真实高度落位。
+            const pres = text.querySelectorAll('pre');
+            for (const entry of slots.values()) {
+                if (entry.preIndex < 0) continue;
+                const pre = pres[entry.preIndex];
+                if (!pre || pre.closest('.TH-render')) continue;
+                if (Math.abs(pre.textContent.length - entry.preLen) > Math.max(64, entry.preLen * 0.25)) continue;
+                entry.pre = pre;
+                entry.prevDisplay = pre.style.getPropertyValue('display');
+                entry.prevPriority = pre.style.getPropertyPriority('display');
+                pre.style.setProperty('display', 'none', 'important');
+                entry.cover = buildFrameCover(entry.snap, entry.box);
+                pre.after(entry.cover);
+            }
             function done() {
                 clearTimeout(timer);
                 obs?.disconnect();
                 watches.delete(done);
+                for (const entry of slots.values()) {
+                    restorePre(entry);
+                    entry.cover?.remove();
+                    entry.cover = null;
+                }
             }
             const apply = () => {
                 const renders = text.querySelectorAll('.TH-render');
                 for (let i = 0; i < renders.length; i++) {
-                    const height = slots.get(i);
-                    if (!height) continue;
+                    const entry = slots.get(i);
+                    if (!entry) continue;
                     const iframe = renders[i].querySelector(':scope > iframe');
                     if (!iframe) continue;
                     slots.delete(i);
-                    holdFrame(iframe, height, held);
+                    restorePre(entry);
+                    const cover = entry.cover ?? (entry.snap ? buildFrameCover(entry.snap, entry.box) : null);
+                    entry.cover = null;
+                    holdFrame(iframe, entry.height, held, entry.snap, cover);
                 }
                 if (!slots.size || !text.isConnected) done();
             };
@@ -870,7 +1151,7 @@ export function createQuiet(chat, settings, signal) {
     }
 
     function changed(records) {
-        let carried;
+        let carried, carriedFrames;
         if (heldImages.size && records.some(record => record.removedNodes.length)) {
             for (const [image, clear] of heldImages) {
                 if (chat.contains(image)) continue;
@@ -880,7 +1161,9 @@ export function createQuiet(chat, settings, signal) {
         }
         if (heldFrames.size && records.some(record => record.removedNodes.length)) {
             for (const [iframe, clear] of heldFrames) {
-                if (!chat.contains(iframe)) clear();
+                if (chat.contains(iframe)) continue;
+                const snap = clear();
+                if (snap) (carriedFrames ??= new WeakMap()).set(iframe, snap);
             }
         }
         if (!chat.childElementCount) {
@@ -922,7 +1205,7 @@ export function createQuiet(chat, settings, signal) {
             const oldCount = Number(last.getAttribute('mesid')) + 1;
             const view = makeView(chat, rows, {
                 sheet, spot, selection, barStyle, progress: spot?.end ? 1 : progress,
-                boxes: media?.boxes, items, carried, oldCount, table: bridge,
+                boxes: media?.boxes, snaps: media?.snaps, items, carried, carriedFrames, oldCount, table: bridge,
             });
             pending = { ...view, selection, barUntil: bridge?.until, moved: 0, glideUntil: 0, timer: setTimeout(stop, MAX_WAIT) };
             bridge?.remove();
