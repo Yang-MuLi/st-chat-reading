@@ -3,10 +3,22 @@ export const latest = chat => chat.querySelector(':scope > .mes.last_mes');
 const origin = chat => chat.getBoundingClientRect().top + chat.clientTop;
 const idOf = message => Number(message.getAttribute('mesid'));
 
+function chatKey(groupId, avatar, name) {
+    return name ? JSON.stringify([groupId != null, groupId ?? avatar, name]) : null;
+}
+
 export function conversation(context) {
-    if (!context.chatId) return null;
-    const owner = context.groupId ?? context.characters[context.characterId]?.avatar;
-    return JSON.stringify([context.groupId != null, owner, context.chatId]);
+    return chatKey(context.groupId, context.characters?.[context.characterId]?.avatar, context.chatId);
+}
+
+// 仅接受酒馆成功改名后发出的文件名。不同人物和群聊即使同名也不能共享进度。
+export function renameKeys({ groupId, avatarId, oldFileName, newFileName } = {}) {
+    if (groupId == null && !avatarId) return null;
+    // 服务器会移除文件名里的冒号等字符，原生事件却仍携带用户输入的名字。
+    const parse = file => typeof file === 'string' && file.endsWith('.jsonl')
+        && chatKey(groupId, avatarId, file.slice(0, -6).replace(/[<>:"/\\|?*]/g, ''));
+    const from = parse(oldFileName), to = parse(newFileName);
+    return from && to && from !== to ? { from, to } : null;
 }
 
 // 消息序号会因插入和删除而变化。用时间与版本指纹作二次校验，不持久化原文。
@@ -36,14 +48,23 @@ function reply(item) {
     if (cached && cached.text === text && cached.time === time && cached.index === index
         && cached.list === list && cached.size === list?.length && cached.info === item.swipe_info) return cached;
     const summary = mark(text);
-    let stable = item.extra?.gen_id != null && item.send_date != null;
+    // 单聊通常只有 send_date。酒馆为每个新备选保存带毫秒的独立发送时间，
+    // 它在同一备选流式写入和编辑时不变。导入的同时间备选仍须用全文区分。
+    const ownTime = item.swipe_info?.[index]?.send_date;
+    // CHAT_CHANGED 可能先于酒馆补齐唯一备选。补齐前后的同一条回复要能互认。
+    const dated = !item.is_user && (!list?.length || ownTime === item.send_date || (list.length === 1 && ownTime == null))
+        && (/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(item.send_date) || Number.isSafeInteger(item.send_date));
+    let stable = item.send_date != null && (item.extra?.gen_id != null || Boolean(dated));
     let ambiguous = false;
     let copies = 1;
     let rank = 0;
     for (let i = 0; i < list?.length; i++) {
         if (i === index) continue;
         const info = item.swipe_info?.[i];
-        if (info && (info.send_date !== item.send_date || info.extra?.gen_id !== item.extra?.gen_id)) continue;
+        if (info && (info.send_date !== item.send_date || info.extra?.gen_id !== item.extra?.gen_id)) {
+            if (!info.send_date && item.extra?.gen_id == null) stable = false;
+            continue;
+        }
         stable = false;
         const other = String(list[i] ?? '');
         if (mark(other) === summary) ambiguous = true;
@@ -77,14 +98,42 @@ function belongs(spot, current) {
 export function versionOf(key, item) {
     const current = reply(item);
     const versionKey = token => JSON.stringify([key, 'reply', current.time, token]);
-    return {
-        key: versionKey(current.token),
-        // 同步层还要核对真实记录键的会话归属，回查不会额外请求或改写旧进度。
-        legacy: saved => {
-            if (!belongs(saved, current)) return null;
-            return saved.branch == null ? JSON.stringify([key, saved.id, saved.swipe ?? 0]) : versionKey(saved.branch);
-        },
+    const legacy = saved => {
+        if (!belongs(saved, current)) return null;
+        return saved.branch == null ? JSON.stringify([key, saved.id, saved.swipe ?? 0]) : versionKey(saved.branch);
     };
+    // 2.0.1 只有一个备选时仍会写正文键，但记录中没有 branch。首个新备选生成后
+    // 还要能找回它。两个旧键都要按原会话和原文核验，不能只靠楼层/时间跨聊天认领。
+    legacy.alternates = saved => {
+        const old = legacy(saved);
+        if (!old) return [];
+        return saved.branch == null ? [old, versionKey(current.body)] : [old];
+    };
+    // 在旧正文仍能核实时沿用它的进度。等编辑或删除另一个备选后再认就太迟了。
+    legacy.upgrade = saved => current.stable && saved.branch !== current.token && belongs(saved, current)
+        ? { ...saved, branch: current.token } : null;
+    return { key: versionKey(current.token), legacy };
+}
+
+// 改名只复制已存在的阅读记录，不为没读过的版本补进度。只读临时对象，绝不切换宿主备选。
+export function renamePairs({ from, to }, messages) {
+    const pairs = [{ from, to, accept: saved => !messages || Boolean(matchSpot(saved, messages)) }];
+    const last = messages?.at(-1);
+    if (!last || last.is_user || !last.swipes?.length) return pairs;
+    const id = messages.length - 1;
+    for (let i = 0; i < last.swipes.length; i++) {
+        const item = i === last.swipe_id ? last : {
+            ...last, ...last.swipe_info?.[i], mes: last.swipes[i], swipe_id: i,
+        };
+        const current = reply(item);
+        const accept = saved => belongs(saved, current);
+        const key = (owner, token) => JSON.stringify([owner, 'reply', current.time, token]);
+        for (const token of new Set([current.token, current.body, current.time])) {
+            pairs.push({ from: key(from, token), to: key(to, token), accept });
+        }
+        pairs.push({ from: JSON.stringify([from, id, i]), to: JSON.stringify([to, id, i]), accept });
+    }
+    return pairs;
 }
 
 /** @param {object} spot 阅读位置 @param {object[]} messages 当前会话 */
@@ -97,24 +146,47 @@ export function identify(spot, messages, item = messages[spot?.id]) {
     return result;
 }
 
+// 部分导入聊天整篇共用一个时间。只有同一页重载才有修改前的原文可比对，
+// 允许中间补删段落或图片地址变化，不把旧文字或额外摘要存进记录。
+function continuousText(before, after) {
+    const a = before?.mes, b = after.mes;
+    if (!a || !b || before.name !== after.name || before.is_system !== after.is_system) return false;
+    const size = Math.min(a.length, b.length);
+    if (size < 32) return false;
+    let start = 0, end = 0;
+    while (start < size && a[start] === b[start]) start++;
+    while (end < size - start && a[a.length - end - 1] === b[b.length - end - 1]) end++;
+    return start + end >= Math.max(32, size / 2);
+}
+
 /** 跨端、重开和切换分支时，不把原版本的位置套在另一篇回复上。 */
-export function matchSpot(spot, messages) {
+export function matchSpot(spot, messages, prior = null) {
     if (!spot) return null;
-    const item = messages[spot.id];
-    const same = m => stamp(m) === spot.stamp && belongs(spot, reply(m));
-    const resolved = (m, id) => ({ ...spot, id, swipe: m.swipe_id ?? 0 });
-    if (item && same(item)) return resolved(item, spot.id);
-    // 消息新增或删除时先在附近找。即使原末条的旧编号已经越界，也不应直接丢弃。
-    for (let n = 1; n <= 96; n++) {
-        for (const id of [spot.id - n, spot.id + n]) {
-            const neighbor = messages[id];
-            if (neighbor && same(neighbor)) return resolved(neighbor, id);
-        }
+    let edited;
+    function inspect(id) {
+        const item = messages[id];
+        if (!item || stamp(item) !== spot.stamp) return null;
+        const current = reply(item);
+        const match = belongs(spot, current);
+        const resolved = { ...spot, id, swipe: current.index };
+        if (match && current.summary === spot.mark) return resolved;
+        // 导入记录可能让多条消息共用毫秒时间。不要把恰巧占据旧编号的另一条当成编辑版。
+        const ordinary = spot.branch == null && !(item.swipes?.length > 1)
+            && current.index === (spot.swipe ?? 0) && (id === spot.id || (item.send_date
+                && !current.index && Number.isInteger(spot.count) && spot.count !== messages.length));
+        if (match || ordinary) edited ??= { item, resolved };
+        return null;
     }
-    // 一条普通回复可以编辑。旧备选的序号被别的版本占用时，不能只凭序号回退。
-    if (!item || stamp(item) !== spot.stamp || (item.swipe_id ?? 0) !== (spot.swipe ?? 0)) return null;
-    if (spot.branch != null || item.swipes?.length > 1) return null;
-    return spot;
+    // 楼层被删或插入后，先找原文。即使旧编号已经越界，也不应直接丢弃。
+    for (let n = 0; n <= 96; n++) {
+        const exact = inspect(spot.id - n) || (n && inspect(spot.id + n));
+        if (exact) return exact;
+    }
+    if (!edited) return null;
+    if (prior && edited.resolved.id === spot.id && continuousText(prior, edited.item)) return edited.resolved;
+    if (messages.some((m, i) => i !== edited.resolved.id
+        && m && m.send_date === edited.item.send_date && stamp(m) === spot.stamp)) return null;
+    return edited.resolved;
 }
 
 export function messageAt(chat, id) {
@@ -178,20 +250,40 @@ export function lineDelta(node, block, top) {
 }
 
 // 记段落内容的数字摘要。编辑或表格回填在上面插入段落后，旧序号可能已指向另一个段落。
-const blockHint = node => fingerprint(node.textContent ?? '');
+export const blockHint = node => fingerprint(node.textContent ?? '');
+export function blockKey(blocks, index) {
+    return {
+        hint: blockHint(blocks[index]),
+        ...(blocks[index - 1] && { prev: blockHint(blocks[index - 1]) }),
+        ...(blocks[index + 1] && { next: blockHint(blocks[index + 1]) }),
+    };
+}
+
 export function resolveBlock(blocks, block) {
     if (!blocks || !block) return null;
     const original = blocks[block.index];
     if (block.hint == null) return original;
-    const matches = node => node?.tagName === block.tag && blockHint(node) === block.hint;
-    if (matches(original)) return original;
-    for (let n = 1; n <= Math.min(128, Math.max(block.index, blocks.length)); n++) {
-        const before = blocks[block.index - n];
-        const after = blocks[block.index + n];
-        if (matches(before)) return before;
-        if (matches(after)) return after;
+    // “……”等分隔句常常重复。先比相邻段落，只有两处前后文同样可信时才选离原位近的。
+    const total = Number(block.prev != null) + Number(block.next != null);
+    let best = original, score = -1;
+    function consider(index) {
+        const node = blocks[index];
+        if (node?.tagName !== block.tag || blockHint(node) !== block.hint) return false;
+        const before = block.prev != null && blocks[index - 1] && blockHint(blocks[index - 1]) === block.prev;
+        const after = block.next != null && blocks[index + 1] && blockHint(blocks[index + 1]) === block.next;
+        const value = Number(Boolean(before)) + Number(Boolean(after));
+        if (value > score) {
+            best = node;
+            score = value;
+        }
+        return value === total;
     }
-    return original;
+    if (consider(block.index)) return best;
+    const limit = Math.min(128, Math.max(block.index, blocks.length));
+    for (let n = 1; n <= limit; n++) {
+        if (consider(block.index - n) || consider(block.index + n)) break;
+    }
+    return best;
 }
 
 export function capture(chat) {
@@ -207,7 +299,10 @@ export function capture(chat) {
         if (node) {
             const rect = node.getBoundingClientRect();
             const y = rect.top - top;
-            if (y <= 20) spot.block = { index, tag: node.tagName, y, hint: blockHint(node), ...lineAnchor(node, top, rect) };
+            // 停在段间留白也要记住下一段。首段前的头像和消息头仍跟随整条消息。
+            if (y <= 20 || (index > 0 && y < chat.clientHeight)) {
+                spot.block = { index, tag: node.tagName, y, ...blockKey(blocks, index), ...lineAnchor(node, top, rect) };
+            }
         }
     }
     return spot;
@@ -222,7 +317,11 @@ function destination(chat, spot) {
         const block = spot.block && resolveBlock(message.querySelector('.mes_text')?.children, spot.block);
         const useBlock = block && block.tagName === spot.block.tag && block.getClientRects().length;
         const node = useBlock ? block : message;
-        const offset = useBlock ? spot.block.y : spot.y;
+        let offset = useBlock ? spot.block.y : spot.y;
+        if (useBlock && spot.block.hint != null && offset > 0 && block.previousElementSibling) {
+            const gap = block.getBoundingClientRect().top - block.previousElementSibling.getBoundingClientRect().bottom;
+            offset = Math.min(offset, Math.max(0, gap));
+        }
         const top = origin(chat);
         const line = useBlock ? lineDelta(node, spot.block, top) : null;
         const delta = line ?? (node.getBoundingClientRect().top - top - offset);

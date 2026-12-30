@@ -1,4 +1,4 @@
-import { canMove, capture, conversation, identify, latest, matchSpot, messageAt, nearbyTurns, scrollToSpot, startOf, versionOf } from './anchors.js';
+import { canMove, capture, conversation, identify, latest, matchSpot, messageAt, nearbyTurns, renameKeys, renamePairs, scrollToSpot, startOf, versionOf } from './anchors.js';
 import { canCatchUp, canResume, exactMatch, metadataStamp } from './handoff.js';
 import { observeNavigation } from './navigation.js';
 
@@ -70,6 +70,8 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     let entry = null;
     let unloaded = null;
     let baseline = null;
+    let integrity = null;
+    let renaming = null;
     let composing = false;
     let hadFocus = document.hasFocus();
 
@@ -80,7 +82,13 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     const atEnd = () => chat.scrollHeight - chat.clientHeight - chat.scrollTop <= 1;
     const moving = () => touching || drag || smooth || now() <= gestureUntil;
     const retained = () => settings.steady || now() < openUntil;
-    const navigation = observeNavigation(chat, signal);
+    const navigation = observeNavigation(chat, signal, () => {
+        if (!live()) return;
+        interrupt();
+        lastTop = chat.scrollTop;
+        rememberMovement();
+        onUpdate();
+    });
     let sizes;
     const observed = new Set();
     function resized() {
@@ -187,6 +195,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }
 
     function interrupt(keepTouch = false) {
+        renaming?.finish(false);
         finishEntry();
         unloaded = null;
         navigation.reset();
@@ -224,12 +233,12 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         }
     }
 
-    function rememberMovement() {
+    function rememberMovement(known = null) {
         if (smooth && navigation.jumping()) {
             if (!navigation.arrived()) return;
             if (!origin) setOrigin(spot);
         }
-        const at = capture(chat);
+        const at = known || capture(chat);
         if (!at) return;
         setSpot(at);
         manual = true;
@@ -261,7 +270,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     function prepareHistory() {
         if (!spot || !anchorItem || !active() || !quiet.active() || !chat.querySelector('#show_more_messages')) return;
         const list = context().chat;
-        const target = matchSpot(identify(spot, list, anchorItem), list);
+        const target = matchSpot(identify(spot, list, anchorItem), list, anchorItem);
         if (!target) return;
         const first = () => Math.max(0, target.id - (quiet.earlier?.() ?? 0));
         const id = first();
@@ -359,9 +368,17 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
 
     // 只在新聊天尚未呈现时短暂等待进度。超时后按本机位置读，慢响应留给下次接手。
     // 同一聊天的刷新始终保留旧画面，不走这条路径。
-    async function enter(first, history, returning = false) {
+    async function enter(first, history, returning = false, rename = null) {
+        const resolve = async token => {
+            if (rename) {
+                const confirmed = await rename.ready;
+                if (rename.ticket !== revision || !active() || document.hidden || (token && token !== entry)) return;
+                if (confirmed) return reveal(rename.spot, rename.ticket, rename.time);
+            }
+            return resumeFromServer(null, returning, token);
+        };
         if (!first || !settings.silent || !settings.steady || document.hidden
-            || !(history || (settings.remember && settings.sync))) return resumeFromServer(null, returning);
+            || !(history || rename || (settings.remember && settings.sync))) return resolve(null);
         const token = entry = {};
         chat.classList.add('st-cr-entering');
         token.timer = setTimeout(() => {
@@ -372,7 +389,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
             finishEntry(token);
         }, ENTRY_MS);
         try {
-            await Promise.all([history, resumeFromServer(null, returning, token)]);
+            await Promise.all([history, resolve(token)]);
         } finally {
             finishEntry(token);
         }
@@ -388,21 +405,56 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         });
     }
 
+    // 酒馆先发 CHAT_CHANGED，装好正文才发 CHAT_RENAMED。两份聊天即使有相同的
+    // 校验标识也可能是从同一个分支复制而来，必须等到宿主确认新旧文件名才交接。
+    function waitForRename(candidate) {
+        const job = renaming = { ...candidate, ticket: revision };
+        job.ready = new Promise(resolve => {
+            const timer = setTimeout(() => job.finish(false), ENTRY_MS / 2);
+            job.finish = confirmed => {
+                clearTimeout(timer);
+                if (renaming === job) renaming = null;
+                resolve(confirmed);
+            };
+        });
+        return job;
+    }
+
+    function renamed(event) {
+        const names = renameKeys(event);
+        if (!names || signal.aborted) return;
+        if (renaming?.from === names.from && renaming.to === names.to && active()) renaming.finish(true);
+        if (!settings.remember) return;
+        // 酒馆切聊天时会原地清空 chat，等待服务器响应期间不能再读取同一个数组。
+        const list = names.to === key && active() ? context().chat.slice() : null;
+        void sync.copy(renamePairs(names, list)).then(() => sync.flush()).catch(() => {
+            if (!signal.aborted) console.warn('[st-chat-reading] Could not copy renamed positions');
+        });
+    }
+
     function opened(reloading = false, delta = 0, first = false) {
         const c = context();
         const next = conversation(c);
         const last = latest(chat);
         const same = next && next === key;
         const transferring = same && handoff?.key === next;
-        const incoming = transferring && handoff.ticket === revision && Math.abs(delta) <= 1
+        const moved = same && reloading && quiet.takeSpot?.();
+        const incoming = !moved && transferring && handoff.ticket === revision && Math.abs(delta) <= 1
             && c.chat.length >= (handoff.record.spot.count ?? 0) && handoff.integrity === c.chatMetadata?.integrity
             && exactMatch(handoff.record.spot, c.chat) && handoff.record.spot;
         const previous = unloaded?.ticket === revision ? unloaded.target : spot && anchorItem && identify(spot, c.chat, anchorItem);
+        const candidate = !same && key && next && previous && integrity && integrity === c.chatMetadata?.integrity
+            && (settings.steady || (settings.remember && manual)) && matchSpot(previous, c.chat);
+        const rename = candidate && { from: key, to: next, spot: candidate, time: remoteAt };
         const prior = same && previous && (settings.steady || (settings.remember && manual) || (reloading && delta))
-            ? matchSpot(previous, c.chat) : null;
-        const continued = same && !smooth && (moving() || touch) && { touching, drag, until: gestureUntil };
+            ? matchSpot(previous, c.chat, anchorItem) : null;
+        // 松手后浏览器仍可能带着惯性往下走。只接续临时画面上尚在发生的真实手势。
+        const glide = same && reloading ? quiet.takeGlide?.() ?? 0 : 0;
+        const continued = same && !smooth && (moving() || touch || glide)
+            && { touching, drag, until: Math.max(glide, gestureUntil) };
         interrupt(Boolean(continued));
         key = next;
+        integrity = c.chatMetadata?.integrity;
         openedCount = c.chat.length;
         baseline = null;
         if (!same) {
@@ -424,7 +476,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         const variant = lastVersion();
         // 刚读取的进度也进了本机缓存。交接在途时，不得从这里绕过上面的二次核对。
         const stored = !transferring && !prior && settings.remember && chooseRecord(sync.local(key), localVersion(variant));
-        const target = incoming || prior || matchSpot(stored?.spot, c.chat);
+        const target = moved || incoming || prior || matchSpot(stored?.spot, c.chat);
         if (incoming) remoteAt = handoff.record.time;
         else if (stored && target) remoteAt = stored.time;
         const deferred = target && !messageAt(chat, target.id);
@@ -435,22 +487,24 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         restore();
         // 短回复无法顶到屏幕上沿。记下面前实际显示的行，后面多出空间也别再挪了。
         if ((!target || deferred) && settings.open && settings.steady && live() && atEnd()) setSpot(capture(chat) ?? spot);
-        if (delta && live()) {
-            chat.scrollBy({ top: delta, behavior: 'instant' });
+        if ((moved || delta) && live()) {
+            if (!moved) chat.scrollBy({ top: delta, behavior: 'instant' });
             appliedTop = lastTop = chat.scrollTop;
-            rememberMovement();
+            // 末页的图片还没解码时真实正文会暂时变短。不能把这时屏幕上被迫露出的
+            // 前文当成用户的新位置，等楼高恢复后仍按刚才读到的精确行校正。
+            rememberMovement(moved);
         }
         // 装回原处之后再交还手势。手指从旧正文划到新正文，仍是同一次滚动。
         if (continued) {
             touching = continued.touching;
             drag = continued.drag;
-            gestureUntil = continued.until;
+            gestureUntil = glide ? Math.max(now() + 100, continued.until) : continued.until;
             if (!touching && !drag) endSoon();
         }
         schedule();
         onUpdate();
         // 刷新同一会话不接管别处的进度。只有首次打开、切换聊天或设备重新成为前台才交接。
-        if (!same && !reloading) void enter(first, history);
+        if (!same && !reloading) void enter(first, history, false, rename && waitForRename(rename));
     }
 
     function focusChanged(event) {
@@ -614,7 +668,9 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }
 
     function loaded() {
-        if (active() && settings.sync && settings.remember) baseline = metadataStamp(context());
+        if (!active()) return;
+        integrity = context().chatMetadata?.integrity;
+        if (settings.sync && settings.remember) baseline = metadataStamp(context());
     }
 
     function swiped(id) {
@@ -766,7 +822,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }, { once: true });
 
     return {
-        opened, loaded, observeLayout, prepareHistory, interrupt, reset, beforeGeneration, swiped, changed, generated: changed, showReply,
+        opened, loaded, renamed, observeLayout, prepareHistory, interrupt, reset, beforeGeneration, swiped, changed, generated: changed, showReply,
         settleGeneration: schedule, navigate, destinations, keepPosition, optionsChanged,
         isReading: () => Boolean(manual && spot),
     };

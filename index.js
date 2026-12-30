@@ -61,6 +61,7 @@ export async function activate() {
         notices();
         swipes();
         if (!settings.silent) quiet.stop();
+        else if (args[0] === 'silent' || args[0] === 'reset') quiet.refresh?.();
     };
     const generation = trackGeneration(reader, settings);
     // 核心的作者注释在扩展之后初始化，会给群聊补齐五个默认字段。
@@ -75,11 +76,15 @@ export async function activate() {
             generation.cancel();
             const pending = reader.prepareHistory();
             if (pending && !await pending) return;
-            background = quiet.opened();
+            // 超时或切到后台时旧画面已撤，迟到的自动点击仍应让出焦点。
+            // 主动打开同名聊天没有持有重载锁，电脑上仍照常聚焦。
+            background = Boolean(quiet.reloading?.());
+            const restored = quiet.opened();
             swipes();
-            reader.opened(background, quiet.delta(), true);
+            reader.opened(restored, quiet.delta(), true);
         }, true],
         [events.CHAT_LOADED, guardComposer(settings, signal, () => background), true],
+        [events.CHAT_RENAMED, reader.renamed],
         [events.GENERATION_AFTER_COMMANDS, generation.start],
         [events.GENERATION_ENDED, generation.ended],
         [events.GENERATION_STOPPED, generation.stopped],

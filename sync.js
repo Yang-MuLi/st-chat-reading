@@ -10,6 +10,8 @@ const SAVE_DELAY = 1000;
 const FIRST_VIEW = 1;
 const TIMEOUT = 3500;
 const CLEAR_TIMEOUT = 4500;
+// 自动迁移可能要等旧读取完成，再核对一次列表和原记录，最后复查清理状态并上传。
+const LEASE_MS = TIMEOUT * 7 + 1000;
 const FUTURE_MS = 3000;
 const ticks = () => globalThis.performance?.now() ?? Date.now();
 // 存储时只写数字编号。旧记录会按这张表解码，新增标签请追加到末尾。
@@ -41,7 +43,9 @@ function position(raw) {
         spot.block = { index: block.index, tag, y: block.y };
         if (unsigned(block.offset)) spot.block.offset = block.offset;
         if (Number.isFinite(block.line)) spot.block.line = block.line;
-        if (unsigned(block.hint)) spot.block.hint = block.hint;
+        for (const key of ['hint', 'prev', 'next']) {
+            if (unsigned(block[key])) spot.block[key] = block[key];
+        }
     }
     return spot;
 }
@@ -66,8 +70,9 @@ function legacyId(records, fallback) {
     let found = null;
     for (const [id, entry] of records) {
         if (found && !newer(entry, records.get(found))) continue;
-        const key = fallback(position(entry.spot));
-        if (typeof key === 'string' && key && hash(key) === id) found = id;
+        const spot = position(entry.spot);
+        const keys = fallback.alternates?.(spot) ?? [fallback(spot)];
+        if (keys.some(key => typeof key === 'string' && key && hash(key) === id)) found = id;
     }
     return found;
 }
@@ -125,6 +130,39 @@ async function download(name, prefix, signal, strict = false) {
     return records;
 }
 
+// 普通 HTTP 下可能没有 Web Locks。用短事务领取同源锁，等待网络时不占用数据库事务。
+// 库里不存进度。过期后另一页可接手，迟到的释放操作不能删掉新所有者的锁。
+function openLocks() {
+    return new Promise((resolve, reject) => {
+        const request = indexedDB.open('st-chat-reading-locks', 1);
+        request.onupgradeneeded = () => request.result.createObjectStore('owners');
+        request.onerror = () => reject(request.error);
+        request.onsuccess = () => resolve(request.result);
+    });
+}
+
+function lease(db, prefix, owner, release = false) {
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction('owners', 'readwrite');
+        const store = tx.objectStore('owners');
+        const request = store.get(prefix);
+        let acquired = false;
+        request.onsuccess = () => {
+            const last = request.result;
+            if (release) {
+                if (last?.owner === owner) store.delete(prefix);
+                return;
+            }
+            const now = globalThis.performance?.timeOrigin != null ? performance.timeOrigin + ticks() : Date.now();
+            if (last?.until > now && last.until <= now + LEASE_MS) return;
+            acquired = true;
+            store.put({ owner, until: now + LEASE_MS }, prefix);
+        };
+        tx.oncomplete = () => resolve(acquired);
+        tx.onabort = () => reject(tx.error);
+    });
+}
+
 // 清理和上传共用同账号的锁。等待清理的标签页拿到锁后还会复查本机缓存。
 async function exclusive(prefix, signal, task) {
     let acquired = false;
@@ -132,13 +170,37 @@ async function exclusive(prefix, signal, task) {
         const locks = globalThis.navigator?.locks;
         if (locks) return await locks.request(prefix, { signal }, () => {
             acquired = true;
-            return task();
+            return task(signal);
         });
     } catch (error) {
         if (acquired || signal.aborted) throw error;
         // 部分浏览器或非安全上下文没有可用的 Web Locks。
     }
-    return task();
+    let db;
+    try {
+        if (globalThis.indexedDB) db = await openLocks();
+    } catch {
+        // 存储被浏览器彻底禁用时仍允许本页使用独立的随机设备编号。
+    }
+    if (!db) return task(signal);
+    const owner = newDevice();
+    try {
+        while (!signal.aborted) {
+            const lifetime = AbortSignal.timeout(LEASE_MS);
+            if (await lease(db, prefix, owner)) {
+                try {
+                    signal.throwIfAborted();
+                    return await task(AbortSignal.any([signal, lifetime]));
+                } finally {
+                    await lease(db, prefix, owner, true);
+                }
+            }
+            await new Promise(resolve => setTimeout(resolve, 125));
+        }
+        signal.throwIfAborted();
+    } finally {
+        db.close();
+    }
 }
 
 async function clearAccount(prefix) {
@@ -173,7 +235,8 @@ async function clearAccount(prefix) {
 /** 清理当前登录账号的浏览器缓存和本扩展的进度文件。 */
 export async function cleanSync() {
     const prefix = namespace();
-    if (prefix) await exclusive(prefix, AbortSignal.timeout(8500), () => clearAccount(prefix));
+    // 旧标签若在持锁时关闭，仍给本次清理留出等待锁过期的时间。
+    if (prefix) await exclusive(prefix, AbortSignal.timeout(LEASE_MS + 1000), () => clearAccount(prefix));
 }
 
 /**
@@ -208,6 +271,9 @@ export function createSync(settings, signal) {
     const now = () => clock() + offset;
     const isFuture = time => clockKnown && Number.isFinite(time) && time > now() + FUTURE_MS;
     const calibrated = new WeakSet();
+    // 迁移和改名可能只凭一次远端读取排队。用来源键和旧位置的摘要标记这种副本，
+    // 刷新页面或交给另一个标签页保存时，也不能把它升级为一次主动翻页。
+    const derived = new WeakMap();
 
     // 缓存还包含别的设备读到的位置和关闭同步时的记录，不能拿整份缓存补传。
     // 待传标记和对应行一起写入同一个本机键。只有设备、摘要和操作时间都相符才可恢复。
@@ -218,6 +284,12 @@ export function createSync(settings, signal) {
             if (!Array.isArray(pair)) continue;
             const entry = rows.get(pair[0]);
             if (!entry || entry.time !== pair[1]) continue;
+            if (pair.length > 3) {
+                const origin = pair[3];
+                if (!Array.isArray(origin) || origin.length !== 2
+                    || !origin.every(value => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value))) continue;
+                derived.set(entry, origin);
+            }
             result.set(pair[0], entry);
             if (pair[2] === 1) calibrated.add(entry);
         }
@@ -315,7 +387,11 @@ export function createSync(settings, signal) {
             reconcile();
             for (const [id, entry] of pending) if (cache.get(id) !== entry) pending.delete(id);
             if (!dirty) return;
-            const markers = Array.from(pending, ([id, entry]) => [id, entry.time, Number(calibrated.has(entry))]);
+            const markers = Array.from(pending, ([id, entry]) => {
+                const marker = [id, entry.time, Number(calibrated.has(entry))];
+                if (derived.has(entry)) marker.push(derived.get(entry));
+                return marker;
+            });
             const data = encode({ device, offset: now() - Date.now(), rows: [...cache], pending: markers });
             localStorage.setItem(prefix, data);
             serialized = data;
@@ -363,11 +439,11 @@ export function createSync(settings, signal) {
     function fixFuture(name, affected, active) {
         if (fixing) return;
         const valid = () => !active.aborted && linked() && clockKnown && filename() === name && !resetting();
-        async function repair() {
+        async function repair(guard) {
             reconcile();
             if (!valid()) return;
             const ticket = revision;
-            const records = await download(name, prefix, active, true);
+            const records = await download(name, prefix, guard, true);
             reconcile();
             // 非安全上下文可能没有 Web Locks。复核途中另一标签改过缓存，就不写这次快照。
             if (!valid() || ticket !== revision || !records) return;
@@ -378,7 +454,7 @@ export function createSync(settings, signal) {
                 row.time = FIRST_VIEW;
                 changed = true;
             }
-            if (changed) await upload(name, records, active);
+            if (changed) await upload(name, records, guard);
             if (valid()) own = newest(merge(new Map(), records, now() + FUTURE_MS));
         }
         // 若这次读取由保存触发，等保存交还锁再校正。失败后等下次正常读取，不重试或轮询。
@@ -387,7 +463,17 @@ export function createSync(settings, signal) {
         }).finally(() => { fixing = null; });
     }
 
-    async function load() {
+    // 只在设备文件消失时丢弃其旧副本。本机阅读位置和独立待传的操作仍可保留。
+    function checkDevice(names, name) {
+        const missing = !names.includes(name);
+        const limited = missing && names.length >= MAX_DEVICES;
+        if (limited && !atLimit) console.warn('[st-chat-reading] Device limit reached');
+        atLimit = limited;
+        if (missing) own = limited ? null : new Map();
+        return missing;
+    }
+
+    async function load(review) {
         if (resetting()) return null;
         const active = lifetime();
         const name = filename();
@@ -402,11 +488,9 @@ export function createSync(settings, signal) {
             trusted = true;
         });
         if (!valid()) return null;
-        const missing = !names.includes(name);
-        const limited = missing && names.length >= MAX_DEVICES;
-        if (limited && !atLimit) console.warn('[st-chat-reading] Device limit reached');
-        atLimit = limited;
-        if (missing) own = limited ? null : new Map();
+        const missing = checkDevice(names, name);
+        if (review && !missing) own = null;
+        const origins = review && new WeakMap();
         const result = new Map();
         const files = await Promise.allSettled(names.slice(0, MAX_DEVICES).map(async file => {
             const records = await download(file, prefix, active);
@@ -421,9 +505,11 @@ export function createSync(settings, signal) {
                     records.set(id, { spot: row.spot, time: FIRST_VIEW });
                 }
                 suspect = affected;
-                own = newest(merge(own ?? new Map(), records, ceiling));
+                own = newest(merge(review ? new Map() : (own ?? new Map()), records, ceiling));
             }
+            if (origins) for (const row of records.values()) origins.set(row, file);
             merge(result, records, ceiling);
+            return true;
         }));
         if (!valid()) return null;
         if (trusted && affected?.size) fixFuture(name, affected, active);
@@ -435,12 +521,27 @@ export function createSync(settings, signal) {
             pending.delete(id);
             remember(id, latest);
         }
+        // 清理可能发生在首次读取的响应返回之前。上传派生副本时要从头核对原记录，
+        // 不能只看同名文件是否还在。网络不完整时留待下次，独立的真实操作仍可保存。
+        if (review && files.length === names.length && files.every(file => file.status === 'fulfilled' && file.value)) {
+            for (const [id, entry] of queuedBefore) {
+                const origin = derived.get(entry);
+                if (!origin || pending.get(id) !== entry) continue;
+                if (matchesSource(id, entry, result)) {
+                    review.set(entry, origins.get(result.get(origin[0])));
+                } else {
+                    pending.delete(id);
+                    dirty = true;
+                }
+            }
+            persist();
+        }
         return result;
     }
 
-    function snapshot() {
+    function snapshot(review) {
         if (reading) return reading;
-        const task = load().catch(() => {
+        const task = load(review).catch(() => {
             if (linked()) console.warn('[st-chat-reading] Sync unavailable');
             return null;
         }).finally(() => { if (reading === task) reading = null; });
@@ -448,10 +549,41 @@ export function createSync(settings, signal) {
         return task;
     }
 
-    function local(key, fallback = null) {
+    // 迁移只复制明确核验过的旧记录，沿用阅读时间。关闭同步期间读过的内容
+    // 可以继续留在本机，不能因为升级或改名就变成一次新的上传。
+    function copyRecord(original, id, source, records, raw = source.spot) {
+        if (source.time <= (cache.get(id)?.time ?? 0) || source.time <= (records?.get(id)?.time ?? 0)) return;
+        const spot = position(raw);
+        if (!spot) return;
+        const entry = { spot, time: source.time };
+        remember(id, entry);
+        pending.delete(id);
+        const verified = sameRow(source, records?.get(original));
+        if (linked() && (pending.get(original) === source || verified)) {
+            const origin = verified ? [original, hash(encode(source.spot))] : derived.get(source);
+            if (origin) derived.set(entry, origin);
+            if (verified || calibrated.has(source)) calibrated.add(entry);
+            pending.set(id, entry);
+            clearTimeout(saveTimer);
+            saveTimer = setTimeout(flush, SAVE_DELAY);
+        }
+        return entry;
+    }
+
+    function local(key, fallback = null, records) {
         if (!enabled() || !key) return null;
         reconcile();
-        const entry = cache.get(hash(key)) ?? cache.get(legacyId(cache, fallback));
+        const id = hash(key);
+        let entry = cache.get(id);
+        if (!entry && fallback) {
+            const original = legacyId(cache, fallback);
+            entry = cache.get(original);
+            // 同步开启时复用本次网络读取，避免用本机旧值抢在另一台设备的新阅读记录之前。
+            if (entry && (!linked() || records !== undefined) && !resetting()) {
+                const upgraded = fallback.upgrade?.(position(entry.spot));
+                if (upgraded) entry = copyRecord(original, id, entry, records, upgraded) ?? entry;
+            }
+        }
         return entry ? { time: entry.time, spot: position(entry.spot) } : null;
     }
 
@@ -484,7 +616,31 @@ export function createSync(settings, signal) {
         }
         // 服务器短暂不可用时浏览器不会发 online。借下一次成功读取补传，不另设轮询。
         if (records && linked() && own && pending.size && !saving && saveTimer == null) void flush();
-        return local(key, fallback);
+        return local(key, fallback, records);
+    }
+
+    // 宿主确认改名后只迁移给定的通用键与备选键。一次核对整批，保留真实阅读时间。
+    // 本机缓存可能含关闭同步期间的活动，只有已排队或能在酒馆核实的原记录可以上传。
+    async function copy(pairs, isCurrent = () => true) {
+        if (!enabled() || !pairs?.length || !isCurrent()) return;
+        reconcile();
+        if (resetting()) return;
+        const active = connection.signal;
+        const online = linked();
+        const records = online ? await snapshot() : null;
+        reconcile();
+        if (active.aborted || !enabled() || online !== linked() || resetting() || !isCurrent()) return;
+        for (const { from, to, accept } of pairs) {
+            if (!from || !to || from === to) continue;
+            const original = hash(from);
+            const id = hash(to);
+            const remote = records?.get(original);
+            let source;
+            for (const row of [cache.get(original), remote]) {
+                if (row && newer(row, source) && accept(position(row.spot))) source = row;
+            }
+            if (source) copyRecord(original, id, source, records);
+        }
     }
 
     function write(key, raw, firstView = false) {
@@ -511,15 +667,84 @@ export function createSync(settings, signal) {
         saveTimer = setTimeout(flush, SAVE_DELAY);
     }
 
+    function matchesSource(id, entry, rows) {
+        const [key, digest] = derived.get(entry);
+        const source = rows.get(key);
+        return source?.time === entry.time && hash(encode(source.spot)) === digest
+            && entry.time > (rows.get(id)?.time ?? 0);
+    }
+
+    // 清理后原设备可能用同一个文件名保存另一条聊天。只为待迁移的来源再读一次，
+    // 同一文件的多个备选合并核对。读不到和明确已经删除要分开处理。
+    async function confirmSources(review, active) {
+        const files = new Map(Array.from(review.values(), name => [name, null]));
+        await Promise.allSettled([...files.keys()].map(async name => {
+            files.set(name, await download(name, prefix, active));
+        }));
+        return files;
+    }
+
     async function commit(active) {
         if (active.aborted || !linked()) return;
         persist(true);
         if (!pending.size) return;
-        if (!own) await snapshot();
+        const review = new Map();
+        if ([...pending.values()].some(entry => derived.has(entry))) {
+            if (reading) await reading;
+            if (active.aborted || !linked() || !pending.size) return;
+            if (!await snapshot(review)) return;
+        } else if (!own) {
+            await snapshot();
+        }
+        if (!own || active.aborted || !linked() || !pending.size) return;
+        const carriesOld = ([id, row]) => {
+            const next = pending.get(id);
+            return !next || derived.has(next) || newer(row, next);
+        };
+        if (review.size || own.size > pending.size || [...own].some(carriesOld)) {
+            // 另一浏览器清理数据不会触发本页的 storage 事件。只有准备把旧行带回文件时
+            // 才复核一次文件列表。上面复用的读取也可能在清理前就开始了。
+            const name = filename();
+            const sources = review.size ? await confirmSources(review, active) : new Map();
+            const names = await list(prefix, active);
+            reconcile();
+            if (active.aborted || !linked() || name !== filename() || !pending.size) return;
+            for (const [id, entry] of pending) {
+                const file = review.get(entry);
+                if (!file) continue;
+                const current = sources.get(file);
+                if (names.includes(file) && !current) {
+                    review.delete(entry);
+                } else if (!current || !names.includes(file) || !matchesSource(id, entry, current)) {
+                    pending.delete(id);
+                    dirty = true;
+                }
+            }
+            persist();
+            if (checkDevice(names, name)) {
+                // 清理前启动的旧读取不能在下一次翻页时把这些行合并回来。
+                revision++;
+                opening = reading = null;
+                suspect.clear();
+            } else if (sources.has(name)) {
+                const file = sources.get(name);
+                if (!file) {
+                    own = null;
+                    return;
+                }
+                for (const [id, row] of file) {
+                    if (isFuture(row.time) || sameRow(row, suspect.get(id))) row.time = FIRST_VIEW;
+                }
+                own = file;
+            } else if (!own) {
+                await snapshot();
+            }
+        }
         if (!own || active.aborted || !linked() || !pending.size) return;
         const name = filename();
         // 只上传这台浏览器主动写过的记录。别的设备和仅本机保存的记录都不跟着走。
-        const batch = new Map(pending);
+        const batch = new Map([...pending].filter(([, entry]) => !derived.has(entry) || review.has(entry)));
+        if (!batch.size) return;
         const records = newest(merge(new Map(own), batch));
         await upload(name, records, active);
         if (active.aborted || !linked()) return;
@@ -549,7 +774,7 @@ export function createSync(settings, signal) {
         if (fixing) return fixing.then(flush);
         if (saving) return saving.then(flush);
         const active = lifetime();
-        saving = exclusive(prefix, active, () => commit(active)).catch(() => {
+        saving = exclusive(prefix, active, commit).catch(() => {
             own = null;
             if (linked()) console.warn('[st-chat-reading] Position saved locally');
         }).finally(() => { saving = null; });
@@ -570,5 +795,5 @@ export function createSync(settings, signal) {
     }, { once: true });
     if (dirty) persist();
     if (pending.size) saveTimer = setTimeout(flush, SAVE_DELAY);
-    return { local, read, write, flush, prefetch, isFuture };
+    return { local, read, write, copy, flush, prefetch, isFuture };
 }

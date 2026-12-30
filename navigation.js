@@ -1,12 +1,55 @@
 /**
- * 酒馆的 /chat-jump 和浏览器拖选都可能在没有滚轮事件时移动正文。
- * 只识别这两次操作的实际位移，不改酒馆的命令或浏览器的滚动函数。
+ * 酒馆的 /chat-jump、键盘聚焦和浏览器拖选都可能在没有滚轮事件时移动正文。
+ * 只识别这些操作的实际位移，不改酒馆的命令或浏览器的滚动函数。
  * @param {HTMLElement} chat 聊天滚动区
  * @param {AbortSignal} signal 扩展生命周期
+ * @param {Function} acceptFocus 立即接纳键盘聚焦造成的聊天区滚动
  */
-export function observeNavigation(chat, signal) {
-    let goals, press;
+export function observeNavigation(chat, signal, acceptFocus) {
+    let goals, press, key;
     const listen = (node, type, handler) => node.addEventListener(type, handler, { capture: true, passive: true, signal });
+
+    // Tab 和酒馆的编辑快捷键会先滚动再发 focusin。就在这一次按键里更新锚点，
+    // 避免首帧前被拉回，也不把后台聚焦或随后到达的自动滚动认作主动翻页。
+    listen(window, 'keydown', event => {
+        key = null;
+        if (!event.isTrusted || event.isComposing || event.defaultPrevented || event.altKey || event.metaKey) return;
+        const tab = event.key === 'Tab' && !event.ctrlKey;
+        const edit = event.key === 'ArrowUp' && !event.shiftKey && event.target.id === 'send_textarea' && !event.target.value;
+        const activate = event.key === 'Enter' && !event.ctrlKey && chat.contains(event.target) && event.target.closest('.mes_edit, .mes_reasoning_edit');
+        if (!tab && !edit && !activate) return;
+        const fullEdit = edit || (activate && event.target.closest('.mes_edit'));
+        const action = { tab, fullEdit, top: chat.scrollTop };
+        key = action;
+        setTimeout(() => { if (key === action) key = null; }, 0);
+    });
+    listen(document, 'focusin', event => {
+        const action = key;
+        key = null;
+        const target = event.target;
+        if (!action || !event.isTrusted || !chat.contains(target)) return;
+        const row = target.closest('.mes');
+        const editor = target.matches('#curEditTextarea, .reasoning_edit_textarea');
+        if (!row || (!action.tab && !editor)) return;
+        // 推理已展开时，酒馆在一次正文编辑里依次聚焦两个输入框。
+        // 保留这次按键给同一楼层的正文，单独编辑推理或用 Tab 选中它时仍正常显示。
+        if (action.reasoning && (row !== action.reasoning || target.id !== 'curEditTextarea')) return;
+        if (action.fullEdit && target.matches('.reasoning_edit_textarea')) {
+            action.reasoning = row;
+            key = action;
+            return;
+        }
+
+        // 浏览器有时只露出文本光标附近的一行。放得下时连同编辑工具栏一起显示。
+        const height = chat.clientHeight;
+        const top = chat.getBoundingClientRect().top + chat.clientTop;
+        const box = target.getBoundingClientRect();
+        const rowTop = editor ? row.getBoundingClientRect().top : box.top;
+        const start = box.bottom - rowTop <= height ? rowTop : box.top;
+        if (box.height <= height && start < top) chat.scrollTop += start - top;
+        else if (box.height <= height && box.bottom > top + height) chat.scrollTop += box.bottom - top - height;
+        if (chat.scrollTop !== action.top) acceptFocus();
+    });
 
     // /chat-jump 及其别名在启动平滑滚动后高亮目标行。连续跳到同一行时，
     // 高亮可能没消失，不能依赖 class 变化。仅在原本要拦截的位移上核对目标。
@@ -54,5 +97,5 @@ export function observeNavigation(chat, signal) {
         return delta > 0 ? press.y >= box.bottom - 4 : press.y <= box.top + 4;
     }
 
-    return { startsJump, jumping: () => Boolean(goals?.length), arrived, selecting, reset() { goals = press = null; } };
+    return { startsJump, jumping: () => Boolean(goals?.length), arrived, selecting, reset() { goals = press = key = null; } };
 }

@@ -64,6 +64,17 @@ export function guardSwipes(chat, settings, signal) {
     $(chat).on('click.stChatReading', selector, boundary);
     signal.addEventListener('abort', () => $(chat).off('click.stChatReading', selector, boundary), { once: true });
 
+    // 只有角色发言，或用户发言还在折叠的历史中时，酒馆会对空目标调用 querySelector。
+    // 仅在没有可编辑目标时拦下这个组合键，保留 ↑ 编辑末条和 Ctrl + Shift + ↑ 导航。
+    document.getElementById('send_textarea')?.addEventListener('keydown', event => {
+        if (!settings.explicit || event.key !== 'ArrowUp' || !event.ctrlKey || event.shiftKey || event.altKey || event.metaKey
+            || event.isComposing || event.defaultPrevented || event.currentTarget.value || !latest(chat)) return;
+        if (!chat.querySelector(':scope > .mes[is_user="true"]')) {
+            event.preventDefault();
+            event.stopPropagation();
+        }
+    }, { signal });
+
     // 仅丢弃从一次拖动合成的点击。手动点按、键盘激活和屏幕阅读器不需要二次确认。
     let press;
     chat.addEventListener('pointerdown', event => {
@@ -84,6 +95,19 @@ export function guardSwipes(chat, settings, signal) {
             event.stopPropagation();
         }
     }, capture);
+
+    // 聚焦后继续往上翻，按钮可能已在画面外。Enter 在按下时激活，空格在
+    // 松开时激活，两种时机都要检查。辅助技术直接发来的 click 不经过这里。
+    function guardActivation(event) {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        const box = button.getBoundingClientRect();
+        const top = chat.getBoundingClientRect().top + chat.clientTop;
+        // 只露出几像素边框也看不到按钮文字。
+        const center = box.top + box.height / 2;
+        if (!box.height || center < Math.max(0, top) || center >= Math.min(innerHeight, top + chat.clientHeight)) event.preventDefault();
+    }
+    button.addEventListener('keydown', guardActivation, { signal });
+    button.addEventListener('keyup', guardActivation, { signal });
 
     let busy = false;
     button.addEventListener('click', async event => {

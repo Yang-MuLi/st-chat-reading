@@ -20,7 +20,16 @@ body > #toast-container > .toast.st-cr-table-notice {
     display: none !important;
 }
 
-#chat.st-cr-explicit > .last_mes.last_swipe .swipeRightBlock > .swipe_right,
+/* 酒馆的 Ctrl + ↑ 会检查右箭头是不是 flex。沿用它隐藏箭头的方式，
+   留住原有布局和快捷键，末个备选的箭头不接收点击或键盘焦点。 */
+#chat.st-cr-explicit > .last_mes.last_swipe .swipeRightBlock > .swipe_right {
+    visibility: hidden !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+    interactivity: inert;
+    transition: none !important;
+}
+
 body.hideAllSwipeButtons #chat .st-cr-new-swipe,
 #chat .mes:not(.last_mes) .st-cr-new-swipe {
     display: none !important;
