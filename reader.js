@@ -1,4 +1,4 @@
-import { canMove, capture, conversation, identify, latest, matchSpot, messageAt, nearbyTurns, renameKeys, renamePairs, scrollToSpot, startOf, versionOf } from './anchors.js';
+import { canMove, capture, conversation, createTail, identify, latest, matchSpot, messageAt, nearbyTurns, renameKeys, renamePairs, scrollToSpot, startOf, versionOf } from './anchors.js';
 import { canCatchUp, canResume, exactMatch, metadataStamp } from './handoff.js';
 import { observeNavigation } from './navigation.js';
 
@@ -36,12 +36,13 @@ function nextPaint(signal) {
 // 酒馆的 scrollChatToBottom 会在绘制前的最后一帧给 #chat.scrollTop 写入整个
 // scrollHeight。等 scroll 事件再纠正就已经闪过一帧。只拦这个越过最大滚动值
 // 的赋值，保留原生触控、键盘和 scrollTo。已有其他扩展接管时不覆盖它。
-function guardBottom(chat, signal, hold) {
+function guardBottom(chat, signal, hold, written) {
     if (Object.hasOwn(chat, 'scrollTop') || !Object.isExtensible(chat)) return;
     const native = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
     if (!native?.set || !native.get) return;
     function set(value) {
         if (this === chat && value > 0 && value >= chat.scrollHeight && hold()) return;
+        if (this === chat) written();
         native.set.call(this, value);
     }
     Object.defineProperty(chat, 'scrollTop', { configurable: true, get: native.get, set });
@@ -81,11 +82,12 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
 
     const listen = (node, event, handler, capture = false) =>
         node?.addEventListener(event, handler, { signal, capture, passive: true });
-    const active = () => !signal.aborted && key && conversation(context()) === key;
-    const live = () => active() && !quiet.active() && !document.hidden && chat.clientHeight && latest(chat);
+    const active = c => !signal.aborted && key && conversation(c ?? context()) === key;
+    const live = c => active(c) && !quiet.active() && !document.hidden && chat.clientHeight && latest(chat);
     const atEnd = () => chat.scrollHeight - chat.clientHeight - chat.scrollTop <= 1;
     const moving = () => touching || drag || smooth || glideFrame != null || now() <= gestureUntil;
     const retained = () => settings.steady || now() < openUntil;
+    const tail = createTail(chat);
     const navigation = observeNavigation(chat, signal, () => {
         if (!live()) return;
         interrupt();
@@ -98,7 +100,8 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     function resized() {
         // ResizeObserver 在布局之后、绘制之前运行。图片、折叠、键盘和流式更新都走同一条路径。
         if (quiet.active()) quiet.realign?.();
-        else if (!moving()) restore();
+        else restore(true);
+        navigation.layout();
         onUpdate();
     }
 
@@ -114,7 +117,8 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     function observeMessage(node, attached) {
         if (attached && node.classList?.contains('mes')) {
             if (observed.has(node)) return;
-            sizes.observe(node);
+            // 酒馆移动上下文分界线时只改变消息的上边框，正文尺寸不会变。
+            sizes.observe(node, { box: 'border-box' });
             observed.add(node);
         } else if (observed.delete(node)) {
             sizes.unobserve(node);
@@ -136,10 +140,10 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         for (const node of chat.children) observeMessage(node, true);
     }
 
-    function setSpot(target) {
+    function setSpot(target, list = target && context().chat) {
+        if (!target?.block) tail.clear();
         spot = target;
         quiet.track?.(target);
-        const list = target && context().chat;
         anchorItem = list && list[target.id];
         anchorCount = list?.length ?? 0;
     }
@@ -150,8 +154,8 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         originItem = origin && list[origin.id];
     }
 
-    function move(target, animate = false) {
-        const changed = scrollToSpot(chat, target, animate);
+    function move(target, animate = false, space) {
+        const changed = scrollToSpot(chat, target, animate, space);
         if (!animate) {
             lastTop = chat.scrollTop;
             if (changed) appliedTop = lastTop;
@@ -171,10 +175,20 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         if (index !== -1) setSpot({ ...spot, id: index });
     }
 
-    function restore() {
-        if (!spot || !retained() || moving() || !live()) return;
-        relink(context().chat);
-        move(spot);
+    function restore(reflow = false) {
+        if (!spot || !retained()) return;
+        if (moving()) {
+            // 读者仍在滑动时，只有明确的布局变化能触发校正。尚未交付的真实
+            // 位移优先，唯独新底部比上一帧更靠上，说明是浏览器强制截短了位置。
+            if (!reflow || !settings.steady || smooth || glideFrame != null || now() < shortcutUntil) return;
+            const top = chat.scrollTop;
+            if (top !== lastTop && !(top < lastTop && atEnd())) return;
+        }
+        const c = context();
+        if (!live(c)) return;
+        relink(c.chat);
+        move(spot, false, settings.steady ? tail : null);
+        return true;
     }
 
     function schedule() {
@@ -265,9 +279,8 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }
 
     // 只记录实际读到的行。即使滚到最底，位置也不绑定到将来尚未追加的消息。
-    function bookmark(firstView = false) {
-        if (!settings.remember || !spot || !active() || !anchorItem) return;
-        const c = context();
+    function bookmark(firstView = false, c = context()) {
+        if (!settings.remember || !spot || !active(c) || !anchorItem) return;
         if (c.chat[spot.id] !== anchorItem) return;
         const current = identify(spot, c.chat);
         if (!current) return;
@@ -277,18 +290,21 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         remoteAt = sync.write(key, current, firstView, variant) ?? sync.local(key)?.time ?? remoteAt;
     }
 
-    function rememberMovement(known = null) {
+    function rememberMovement(known = null, c = context()) {
         if (smooth && navigation.jumping()) {
             if (!navigation.arrived()) return;
             if (!origin) setOrigin(spot);
         }
+        // 末尾空白在正文之后，先量这一帧的文字，再收回已经翻过的空白，
+        // 避免在同一次滚动里刚改完样式就强制重新排版。
         const at = known || capture(chat);
+        if (!known && tail.trim()) navigation.layout();
         if (!at) return;
-        setSpot(at);
+        setSpot(at, c.chat);
         manual = true;
         revision++;
         onManual();
-        bookmark();
+        bookmark(false, c);
     }
 
     // 只给已确定的目标留出排版时间，不能延长接收远端进度的窗口。
@@ -532,6 +548,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         openedCount = c.chat.length;
         baseline = null;
         if (!same) {
+            tail.clear();
             setOrigin(null);
             remoteAt = 0;
             manual = false;
@@ -615,18 +632,18 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         }, 90);
     }
 
-    function intent(keyName = null) {
+    function intent(keyName = null, from = chat.scrollTop) {
         cancelGlide();
         finishEntry();
         if (!key) return;
         revision++;
-        keyMove = keyName && { name: keyName, from: chat.scrollTop };
+        keyMove = keyName && { name: keyName, from };
         gestureUntil = now() + MOVE_MS;
         if (quiet.active()) return;
         smooth = false;
         openUntil = 0;
         appliedTop = null;
-        lastTop = chat.scrollTop;
+        lastTop = from;
     }
 
     function reachedKeyTarget() {
@@ -675,9 +692,11 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         idle = setTimeout(finishMovement, MOVE_MS);
     }
 
-    function scrolled() {
+    function scrolled(event) {
         onUpdate();
-        if (!live()) return;
+        // 同步处理这一次位移时共用酒馆上下文。下一次事件仍要核对当前聊天。
+        const c = context();
+        if (!live(c)) return;
         const top = chat.scrollTop;
         if (appliedTop != null && Math.abs(top - appliedTop) <= 1) {
             appliedTop = null;
@@ -687,6 +706,9 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         appliedTop = null;
         const diff = top - lastTop;
         if (Math.abs(diff) < 0.5) return;
+        // 图片失效或折叠时，压底的 scroll 可能先于 ResizeObserver 到达。
+        // 即使手指还按着，也不能把这次布局变化记成用户主动翻页。
+        if (diff < -1 && settings.steady && atEnd() && restore(true)) return;
         // 按键明确要求向上时，迟到的宿主跳底不属于本次翻页。
         if (keyMove && settings.steady && diff > 0
             && (keyMove.name === 'Home' || keyMove.name === 'PageUp' || keyMove.name === 'ArrowUp') && atEnd()) {
@@ -709,15 +731,15 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         lastTop = chat.scrollTop;
         if (moving()) {
             cancelGlide();
-            if (!smooth) rememberMovement();
+            if (!smooth) rememberMovement(null, c);
             gestureUntil = now() + MOVE_MS;
             endSoon();
-        } else if (selecting) {
-            rememberMovement();
+        } else if (selecting || (event?.isTrusted && navigation.fromFrame(diff))) {
+            rememberMovement(null, c);
         } else if (retained()) {
             restore();
         } else {
-            setSpot(capture(chat));
+            setSpot(capture(chat), c.chat);
         }
     }
 
@@ -832,6 +854,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
                 revision++;
             }
         }
+        if (!settings.steady) tail.clear();
         chat.classList.toggle('st-cr-steady', settings.steady);
         if (['remember', 'sync', 'reset'].includes(option)) {
             finishEntry();
@@ -847,12 +870,14 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
 
     chat.classList.toggle('st-cr-steady', settings.steady);
     observeLayout();
-    guardBottom(chat, signal, () => settings.steady && spot && now() > shortcutUntil && active());
+    guardBottom(chat, signal, () => settings.steady && spot && now() > shortcutUntil && active(), navigation.written);
     // 连续重载时，前一次请求的延迟滚动可能落在临时画面上。只采纳有手势的位移。
     quiet.motion?.(() => (touching || drag || now() <= gestureUntil) && (wheel || true));
     listen(chat, 'wheel', event => {
         if (!event.deltaY || event.ctrlKey) return;
-        intent();
+        // 连续滚轮时，合成线程可能已经移动了正文，紧接着才派发 wheel 和
+        // scroll。起点只能用上次确认过的位置，否则整段上翻都会被算成零。
+        intent(null, lastTop);
         const unit = event.deltaMode === 1 ? 20 : event.deltaMode === 2 ? chat.clientHeight : 1;
         const initial = wheel && wheel.until > now() ? wheel.target : chat.scrollTop;
         wheel = { from: chat.scrollTop, target: Math.max(0, Math.min(chat.scrollHeight - chat.clientHeight, initial + event.deltaY * unit)), until: now() + 115 };
@@ -934,7 +959,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }, true);
     // 媒体解码时尺寸可能比 ResizeObserver 提前一个动画帧变化。
     for (const type of ['load', 'error', 'loadeddata', 'toggle']) {
-        listen(chat, type, () => { restore(); schedule(); }, true);
+        listen(chat, type, () => { restore(true); schedule(); }, true);
     }
     listen(window.visualViewport, 'resize', schedule);
     listen(window, 'resize', schedule);
@@ -947,6 +972,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         if (key && settings.silent && !document.hidden && !chat.childElementCount && !quiet.active() && !context().chat.length) {
             sync.prefetch();
         }
+        if (!chat.childElementCount && !quiet.active()) tail.clear();
         observeMessages(records);
         schedule();
     });
@@ -956,6 +982,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         sizes.disconnect();
         messages.disconnect();
         observed.clear();
+        tail.clear();
         chat.classList.remove('st-cr-steady');
     }, { once: true });
 

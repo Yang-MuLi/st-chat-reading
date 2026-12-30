@@ -49,7 +49,7 @@ function paragraphPicker(chat, nav, settings, reader, signal) {
         if (!visible) {
             message = null;
             dragging = false;
-            slider.parentElement.hidden = true;
+            if (!slider.parentElement.hidden) slider.parentElement.hidden = true;
             return;
         }
         if (dragging && message?.isConnected) return;
@@ -59,10 +59,12 @@ function paragraphPicker(chat, nav, settings, reader, signal) {
         const blocks = message?.querySelector('.mes_text')?.children;
         const count = blocks?.length ?? 0;
         // 越过短消息时保持侧栏高度，避免按钮在指针下换位。
-        slider.parentElement.hidden = false;
-        slider.disabled = count < 2;
-        slider.max = Math.max(1, count);
-        slider.value = count < 2 ? 1 : Math.min(count, crossing(blocks, line) + 1);
+        const value = count < 2 ? 1 : Math.min(count, crossing(blocks, line) + 1);
+        const max = String(Math.max(1, count));
+        if (slider.parentElement.hidden) slider.parentElement.hidden = false;
+        if (slider.disabled !== (count < 2)) slider.disabled = count < 2;
+        if (slider.max !== max) slider.max = max;
+        if (slider.valueAsNumber !== value) slider.value = value;
         label();
     };
 }
@@ -177,28 +179,30 @@ export function mountPresentation(fragment, settings, device, reader, signal) {
     function refreshNav() {
         if (!nav.isConnected) return;
         const destinations = reader.destinations();
+        paragraphs(mode === 'sidebar' && destinations.available);
         if (nav.hidden === Boolean(destinations.available)) nav.hidden = !destinations.available;
         for (const button of buttons) {
             const disable = !destinations[button.dataset.go];
             if (button.disabled !== disable) button.disabled = disable;
         }
-        paragraphs(mode === 'sidebar' && destinations.available);
     }
 
     function refresh() {
         frame = null;
         if (signal.aborted || document.hidden || chat.firstElementChild?.hasAttribute('data-stcr-quiet')) return;
         immersion?.check();
-        if (profile().progress) {
-            const distance = chat.scrollHeight - chat.clientHeight;
-            const ratio = distance > 0 ? Math.max(0, Math.min(1, chat.scrollTop / distance)) : 1;
+        const showProgress = profile().progress;
+        const distance = showProgress ? chat.scrollHeight - chat.clientHeight : 0;
+        const ratio = distance > 0 ? Math.max(0, Math.min(1, chat.scrollTop / distance)) : 1;
+        // 先量导航所需的行和段落，最后再改进度条样式。
+        if (mode !== 'wand' || menu?.style.display !== 'none') refreshNav();
+        if (showProgress) {
             const percent = String(Math.round(ratio * 100));
             if (progress.getAttribute('aria-valuenow') !== percent) progress.setAttribute('aria-valuenow', percent);
             progress.firstElementChild.style.transform = 'scaleX(' + ratio + ')';
             const hide = !SillyTavern.getContext().chatId || !chat.childElementCount;
             if (progress.hidden !== hide) progress.hidden = hide;
         }
-        if (mode !== 'wand' || menu?.style.display !== 'none') refreshNav();
     }
 
     function schedule() {

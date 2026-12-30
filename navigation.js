@@ -1,6 +1,6 @@
 /**
- * 酒馆的 /chat-jump、键盘聚焦和浏览器拖选都可能在没有滚轮事件时移动正文。
- * 只识别这些操作的实际位移，不改酒馆的命令或浏览器的滚动函数。
+ * 酒馆的 /chat-jump、键盘聚焦、浏览器拖选及嵌入页都能在外层没有滚轮事件时移动正文。
+ * 只在当前聊天区区分主动翻页与脚本定位，不改浏览器原型或酒馆命令。
  * @param {HTMLElement} chat 聊天滚动区
  * @param {AbortSignal} signal 扩展生命周期
  * @param {Function} acceptFocus 立即接纳键盘聚焦造成的聊天区滚动
@@ -51,6 +51,86 @@ export function observeNavigation(chat, signal, acceptFocus) {
         if (chat.scrollTop !== action.top) acceptFocus();
     });
 
+    // 状态栏的内页滑到边缘后，浏览器可以继续滚父聊天。隔离的内页既不向
+    // 父页派发 wheel，也不一定更新 :hover。只核对外框，不访问内页的内容。
+    const frames = chat.getElementsByTagName?.('iframe');
+    let height = 0, viewport = 0, writeFrame, observed, observer;
+    let smoothUntil = 0;
+    const methods = new Map();
+
+    function written(name, options) {
+        if (!height) return;
+        if (options?.behavior === 'smooth') {
+            // 已经到底时再跳底不会产生 scrollend。空操作不能占用下一次滚轮。
+            const from = chat.scrollTop;
+            const to = Number(options.top) + (name === 'scrollBy' ? from : 0);
+            const target = Math.max(0, Math.min(to, chat.scrollHeight - chat.clientHeight));
+            if (!Number.isFinite(target) || Math.abs(target - from) <= 1) return;
+            smoothUntil = performance.now() + 1200;
+        }
+        if (writeFrame == null) writeFrame = requestAnimationFrame(() => { writeFrame = null; });
+    }
+
+    function releaseFrames() {
+        if (writeFrame != null) cancelAnimationFrame(writeFrame);
+        writeFrame = null;
+        height = viewport = smoothUntil = 0;
+        observer?.disconnect();
+        observed = null;
+        for (const [name, method] of methods) if (chat[name] === method) delete chat[name];
+        methods.clear();
+    }
+
+    function layout() {
+        const frame = frames?.[0];
+        if (!frame) {
+            if (observed) releaseFrames();
+            return;
+        }
+        // 占位块和状态栏可能等高，替换时整层消息没有尺寸变化。用 load
+        // 接住装入，只观察第一个外框；它移除后再交给剩余的第一个。
+        if (observed !== frame) {
+            observer ??= new ResizeObserver(layout);
+            observer.disconnect();
+            observer.observe(frame);
+            observed = frame;
+        }
+        height = chat.scrollHeight;
+        viewport = chat.clientHeight;
+        // 脚本滚动也会派发可信的 scroll。仅在有嵌入页时标记当前聊天的
+        // 直接调用，保留原方法、参数及返回值，不覆盖其他扩展自定义的方法。
+        if (methods.size || !Object.isExtensible(chat)) return;
+        for (const name of ['scrollTo', 'scrollBy', 'scroll']) {
+            if (Object.hasOwn(chat, name) || typeof chat[name] !== 'function') continue;
+            const original = chat[name];
+            function method(...args) {
+                if (this === chat) written(name, args[0]);
+                return original.apply(this, args);
+            }
+            Object.defineProperty(chat, name, { configurable: true, writable: true, value: method });
+            methods.set(name, method);
+        }
+    }
+
+    function fromFrame(delta) {
+        if (!height || writeFrame != null || performance.now() < smoothUntil || !frames[0] || Math.abs(delta) > viewport
+            || chat.scrollHeight !== height || chat.clientHeight !== viewport || !document.hasFocus()) return false;
+        // 用滚动前的位置检查可见性，滚轮可能刚好把小卡片移出屏幕。
+        const box = chat.getBoundingClientRect();
+        const top = box.top + chat.clientTop - delta;
+        for (const frame of frames) {
+            const rect = frame.getBoundingClientRect();
+            if (!rect.width || !rect.height || rect.bottom <= top || rect.top >= top + viewport
+                || rect.right <= box.left || rect.left >= box.right || !frame.closest('.mes_text')) continue;
+            const css = getComputedStyle(frame);
+            if (css.pointerEvents !== 'none' && css.visibility === 'visible') return true;
+        }
+        return false;
+    }
+    listen(chat, 'load', event => { if (event.target.tagName === 'IFRAME') layout(); });
+    listen(chat, 'scrollend', () => { smoothUntil = 0; });
+    signal.addEventListener('abort', releaseFrames, { once: true });
+
     // /chat-jump 及其别名在启动平滑滚动后高亮目标行。连续跳到同一行时，
     // 高亮可能没消失，不能依赖 class 变化。仅在原本要拦截的位移上核对目标。
     function startsJump(from, to) {
@@ -97,5 +177,5 @@ export function observeNavigation(chat, signal, acceptFocus) {
         return delta > 0 ? press.y >= box.bottom - 4 : press.y <= box.top + 4;
     }
 
-    return { startsJump, jumping: () => Boolean(goals?.length), arrived, selecting, reset() { goals = press = key = null; } };
+    return { layout, written, fromFrame, startsJump, jumping: () => Boolean(goals?.length), arrived, selecting, reset() { goals = press = key = null; } };
 }

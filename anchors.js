@@ -1,5 +1,14 @@
 // 只记住消息和段落相对聊天区的位置。重载会销毁 DOM，图片也会改变之前的楼高。
-export const latest = chat => chat.querySelector(':scope > .mes.last_mes');
+export function latest(chat) {
+    // 一条带表格的消息可能就有上千个后代。先从末尾略过状态栏等同级元素，
+    // 仅在酒馆正在更换末条标记时，才需要按原选择器找回带标记的楼层。
+    for (let row = chat.lastElementChild; row; row = row.previousElementSibling) {
+        if (!row.classList.contains('mes')) continue;
+        if (row.classList.contains('last_mes')) return row;
+        break;
+    }
+    return chat.querySelector(':scope > .mes.last_mes');
+}
 const origin = chat => chat.getBoundingClientRect().top + chat.clientTop;
 const idOf = message => Number(message.getAttribute('mesid'));
 
@@ -232,7 +241,17 @@ export function matchSpot(spot, messages, prior = null, previousCount = spot?.co
 }
 
 export function messageAt(chat, id) {
-    return Number.isInteger(id) ? chat.querySelector(`:scope > .mes[mesid="${id}"]`) : null;
+    if (!Number.isInteger(id)) return null;
+    // 已展开的消息通常连续，首条之前可能还有“显示更多”。编号只用来猜位置，
+    // 每次都核验真实节点。删层、插入插件面板、重载换节点时仍按原编号查找。
+    const rows = chat.children;
+    let start = 0;
+    while (rows?.[start] && !rows[start].classList.contains('mes')) start++;
+    if (rows?.[start]) {
+        const row = rows[start + id - idOf(rows[start])];
+        if (row?.classList.contains('mes') && row.getAttribute('mesid') === String(id)) return row;
+    }
+    return chat.querySelector(`:scope > .mes[mesid="${id}"]`);
 }
 
 export function startOf(message, gap) {
@@ -273,11 +292,11 @@ export function releaseMeasurements() {
     measuredCount = 0;
 }
 
-function measure(block) {
+function measure(block, large = false) {
     if (typeof MutationObserver === 'undefined' || block?.nodeType !== 1) return;
     const current = measured.get(block);
     if (current && !tracker.takeRecords().length) return current;
-    if (!current && block.tagName !== 'TABLE' && block.tagName !== 'PRE' && block.tagName !== 'BLOCKQUOTE'
+    if (!current && !large && block.tagName !== 'TABLE' && block.tagName !== 'PRE' && block.tagName !== 'BLOCKQUOTE'
         && block.childElementCount < 12
         && !(block.firstChild?.length >= 512)) return;
     if (current || measuredCount >= 3) releaseMeasurements();
@@ -426,8 +445,16 @@ export function linePosition(block, part, index, line) {
     if (rows?.length > 1) {
         const row = part.parentElement.closest(block.tagName === 'TABLE' ? 'tr' : 'li');
         if (row && (row.parentElement === block || row.parentElement?.parentElement === block)) {
-            result.rowHint = blockHint(row);
-            result.rowOffset = offsetIn(row, part, index);
+            // 行很长时连续翻动通常还在同一个单元格。只保留当前文本节点在
+            // 该行中的起点，插行或编辑后与整块索引一起失效，坐标仍然现量。
+            const data = measured.has(block) && measure(block);
+            let last = data?.lastRow;
+            if (last?.row !== row || last.part !== part) {
+                last = { row, part, hint: blockHint(row), start: offsetIn(row, part, 0) };
+                if (data) data.lastRow = last;
+            }
+            result.rowHint = last.hint;
+            result.rowOffset = last.start + index;
         }
     }
     return result;
@@ -485,10 +512,16 @@ function uniqueRow(node, rows, hint) {
 }
 
 // 记段落内容的数字摘要。编辑或表格回填在上面插入段落后，旧序号可能已指向另一个段落。
-export function blockHint(node) {
-    const data = measured.has(node) && measure(node);
-    if (!data) return fingerprint(node.textContent ?? '');
-    return data.hint ??= fingerprint(node.textContent ?? '');
+export function blockHint(node, nearby = false) {
+    let data = measured.has(node) && measure(node);
+    if (data?.hint != null) return data.hint;
+    const text = node.textContent ?? '';
+    // 长段以加粗、链接等行内标签开头时，首个子节点看不出全文长度。
+    // 只在眼前及相邻两段复用这次读取，不为定位途中扫过的每一段建观察器。
+    if (!data && nearby && text.length >= 512) data = measure(node, true);
+    const hint = fingerprint(text);
+    if (data) data.hint = hint;
+    return hint;
 }
 // 短段两侧都可能是几千行的大表，翻动时无需重读邻表。
 function measureAround(blocks, index) {
@@ -500,9 +533,9 @@ function measureAround(blocks, index) {
 export function blockKey(blocks, index) {
     measureAround(blocks, index);
     return {
-        hint: blockHint(blocks[index]),
-        ...(blocks[index - 1] && { prev: blockHint(blocks[index - 1]) }),
-        ...(blocks[index + 1] && { next: blockHint(blocks[index + 1]) }),
+        hint: blockHint(blocks[index], true),
+        ...(blocks[index - 1] && { prev: blockHint(blocks[index - 1], true) }),
+        ...(blocks[index + 1] && { next: blockHint(blocks[index + 1], true) }),
     };
 }
 
@@ -575,12 +608,78 @@ export function capture(chat) {
     return spot;
 }
 
-function destination(chat, spot) {
+// 末页变短时，浏览器会把 scrollTop 截到新底部。只在正文后补足读到的这一行，
+// 不往聊天里插节点，也不让已失效的图片继续占着原来的尺寸。
+export function createTail(chat) {
+    let size = 0, spacing = '';
+    function set(value) {
+        if (value === size) return;
+        if (!size || !value) chat.toggleAttribute('data-stcr-tail', Boolean(value));
+        size = value;
+        if (size) chat.style.setProperty('--st-cr-tail', size + 'px');
+        else {
+            spacing = '';
+            chat.style.removeProperty('--st-cr-tail');
+            chat.style.removeProperty('--st-cr-tail-gap');
+        }
+        return true;
+    }
+
+    // 主题的纵向间距也会加在 ::after 前面。只差几像素时，不抵消这段
+    // 间距就会反复补空、收回。row-gap 的百分比按内容高度，margin 却按宽度。
+    function matchGap(height) {
+        const css = getComputedStyle(chat);
+        let gap = css.rowGap;
+        if (gap === 'normal' || gap === '0px') gap = '';
+        if (gap.includes('%')) {
+            const inner = height - parseFloat(css.paddingTop) - parseFloat(css.paddingBottom);
+            gap = gap.replace(/([\d.]+)%/g, (_, amount) => inner * amount / 100 + 'px');
+        }
+        if (spacing === gap) return false;
+        spacing = gap;
+        chat.style.setProperty('--st-cr-tail-gap', gap);
+        return true;
+    }
+
+    function fit(wanted, end, block, mark, line) {
+        if (!size && wanted <= end + 1) return end;
+        if (wanted <= 1 || !block || (mark.hint !== blockHint(block) && !(line != null && mark.rowHint != null))
+            || (line == null && block.getBoundingClientRect().height + mark.y <= 0)) {
+            set(0);
+            return Math.max(0, chat.scrollHeight - chat.clientHeight);
+        }
+        const height = chat.clientHeight;
+        const target = Math.round(wanted);
+        if (matchGap(height) && size) end = chat.scrollHeight - height;
+        // 内容不足一屏时，scrollHeight 被抬到了 clientHeight。临时补一屏再量，
+        // 得到真实末尾（含主题的间距），不会在短聊天里多留整屏空白。
+        if (!end) {
+            set(height);
+            end = chat.scrollHeight - height;
+        }
+        const natural = end - size;
+        set(Math.min(height, Math.max(0, target - natural)));
+        return Math.max(0, natural + size);
+    }
+
+    function trim() {
+        if (!size) return;
+        if (chat.scrollTop <= 1) return set(0);
+        const remaining = chat.scrollHeight - chat.clientHeight - chat.scrollTop;
+        if (remaining >= 1) return set(Math.max(0, size - Math.round(remaining)));
+    }
+    return { fit, trim, clear: () => set(0) };
+}
+
+function destination(chat, spot, tail) {
     const end = Math.max(0, chat.scrollHeight - chat.clientHeight);
     let target = end;
     if (!spot.end) {
         const message = messageAt(chat, spot.id);
-        if (!message?.getClientRects().length) return null;
+        if (!message?.getClientRects().length) {
+            tail?.clear();
+            return null;
+        }
         const block = spot.block && resolveBlock(message.querySelector('.mes_text')?.children, spot.block);
         const useBlock = block && block.tagName === spot.block.tag && block.getClientRects().length;
         const node = useBlock ? block : message;
@@ -592,7 +691,9 @@ function destination(chat, spot) {
         const top = origin(chat);
         const line = useBlock ? lineDelta(node, spot.block, top) : null;
         const delta = line ?? (node.getBoundingClientRect().top - top - offset);
-        target = Math.max(0, Math.min(chat.scrollTop + delta, end));
+        const wanted = Math.max(0, chat.scrollTop + delta);
+        const limit = tail ? tail.fit(wanted, end, useBlock && block, spot.block, line) : end;
+        target = Math.min(wanted, limit);
     }
     return Math.abs(target - chat.scrollTop) > 1 ? target : null;
 }
@@ -601,8 +702,8 @@ export function canMove(chat, spot) {
     return destination(chat, spot) != null;
 }
 
-export function scrollToSpot(chat, spot, smooth = false) {
-    const target = destination(chat, spot);
+export function scrollToSpot(chat, spot, smooth = false, tail) {
+    const target = destination(chat, spot, tail);
     if (target == null) return false;
     const animate = smooth && !matchMedia('(prefers-reduced-motion: reduce)').matches;
     chat.scrollTo({ top: target, behavior: animate ? 'smooth' : 'instant' });
@@ -611,16 +712,30 @@ export function scrollToSpot(chat, spot, smooth = false) {
 
 // “轮”从用户消息算起，只在已经显示的范围内导航，不自动展开几百条历史。
 export function nearbyTurns(chat, gap) {
-    const turns = chat.querySelectorAll(':scope > .mes[is_user="true"]');
+    // 固定导航每次滚动都要找上一轮和下一轮。只在聊天区的直接子节点里
+    // 二分，每次从中点向右找一条用户消息，略过角色回复和插入的面板。
+    const rows = chat.children;
+    const user = row => row.classList.contains('mes') && row.getAttribute('is_user') === 'true';
     const line = origin(chat) + gap;
+    let previous, next;
     let lo = 0;
-    let hi = turns.length;
+    let hi = rows.length;
     while (lo < hi) {
         const mid = (lo + hi) >>> 1;
-        if (turns[mid].getBoundingClientRect().top < line - 2) lo = mid + 1;
-        else hi = mid;
+        let i = mid;
+        while (i < hi && !user(rows[i])) i++;
+        if (i < hi && rows[i].getBoundingClientRect().top < line - 2) {
+            previous = rows[i];
+            lo = i + 1;
+        } else {
+            if (i < hi) next = rows[i];
+            hi = mid;
+        }
     }
-    const previous = turns[lo - 1];
-    if (turns[lo]?.getBoundingClientRect().top <= line + 2) lo++;
-    return { previous: startOf(previous, gap), next: startOf(turns[lo], gap) };
+    if (next && next.getBoundingClientRect().top <= line + 2) {
+        do {
+            next = next.nextElementSibling;
+        } while (next && !user(next));
+    }
+    return { previous: startOf(previous, gap), next: startOf(next, gap) };
 }

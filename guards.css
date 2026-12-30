@@ -4,6 +4,19 @@
     scroll-behavior: auto;
 }
 
+/* 空间留在全部消息之后，旧画面的影子列表不会再补第二次。 */
+#chat.st-cr-steady[data-stcr-tail]::after {
+    content: '';
+    display: block;
+    order: 1;
+    flex: none;
+    width: 1px;
+    height: var(--st-cr-tail);
+    margin-top: calc(-1 * var(--st-cr-tail-gap, 0px));
+    pointer-events: none;
+    overflow-anchor: none;
+}
+
 /* 只接续初次加载的空档，让新聊天第一眼就落在阅读处。滚动区仍能接收手势。 */
 #chat.st-cr-entering > :not([data-stcr-quiet]) {
     visibility: hidden !important;
