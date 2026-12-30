@@ -671,7 +671,7 @@ export function createTail(chat) {
     return { fit, trim, clear: () => set(0) };
 }
 
-function destination(chat, spot, tail) {
+function destination(chat, spot, tail, step = 0) {
     const end = Math.max(0, chat.scrollHeight - chat.clientHeight);
     let target = end;
     if (!spot.end) {
@@ -691,7 +691,8 @@ function destination(chat, spot, tail) {
         const top = origin(chat);
         const line = useBlock ? lineDelta(node, spot.block, top) : null;
         const delta = line ?? (node.getBoundingClientRect().top - top - offset);
-        const wanted = Math.max(0, chat.scrollTop + delta);
+        // 同帧收起表格并滚动时，一次算出最终位置，避免先回旧行再翻一遍。
+        const wanted = Math.max(0, chat.scrollTop + delta + step);
         const limit = tail ? tail.fit(wanted, end, useBlock && block, spot.block, line) : end;
         target = Math.min(wanted, limit);
     }
@@ -702,8 +703,8 @@ export function canMove(chat, spot) {
     return destination(chat, spot) != null;
 }
 
-export function scrollToSpot(chat, spot, smooth = false, tail) {
-    const target = destination(chat, spot, tail);
+export function scrollToSpot(chat, spot, smooth = false, tail, step) {
+    const target = destination(chat, spot, tail, step);
     if (target == null) return false;
     const animate = smooth && !matchMedia('(prefers-reduced-motion: reduce)').matches;
     chat.scrollTo({ top: target, behavior: animate ? 'smooth' : 'instant' });

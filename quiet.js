@@ -613,13 +613,13 @@ export function createQuiet(chat, settings, signal) {
         const top = chat.scrollTop;
         const expected = pending.base + pending.moved;
         if (top === expected) return;
-        const input = motion?.();
+        const input = motion?.(expected, top);
         const time = performance.now();
         if (!input && time >= pending.glideUntil && !gliding()) {
             chat.scrollTo({ top: expected, behavior: 'instant' });
             return;
         }
-        if (time < input?.until && chat.scrollHeight - chat.clientHeight - top <= 1 && Math.abs(top - input.target) > 3) {
+        if (top > expected && time < input?.until && top > input.target + 3 && chat.scrollHeight - chat.clientHeight - top <= 1) {
             chat.scrollTo({ top: input.target, behavior: 'instant' });
         }
         if (!input?.until) pending.glideUntil = time + 100;
@@ -810,6 +810,6 @@ export function createQuiet(chat, settings, signal) {
         return result;
     }
 
-    return { opened, reloading, refresh, realign, active: () => Boolean(pending), delta: () => delta, takeSpot, takeGlide, earlier: () => pending?.earlier() ?? 0,
+    return { opened, reloading, refresh, realign, follow, active: () => Boolean(pending), delta: () => delta, takeSpot, takeGlide, earlier: () => pending?.earlier() ?? 0,
         track, motion: read => { motion = read; }, stop };
 }

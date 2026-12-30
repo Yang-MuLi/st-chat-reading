@@ -59,7 +59,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     let originItem = null;
     let anchorItem = null;
     let anchorCount = 0;
-    let frame, glideFrame, idle, focusTimer, wheel, touch, touching, drag, smooth;
+    let frame, glideFrame, wheelFrame, idle, focusTimer, wheel, touch, touching, drag, smooth;
     let gestureUntil = 0;
     let keyMove = null;
     let shortcutUntil = 0;
@@ -85,7 +85,12 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     const active = c => !signal.aborted && key && conversation(c ?? context()) === key;
     const live = c => active(c) && !quiet.active() && !document.hidden && chat.clientHeight && latest(chat);
     const atEnd = () => chat.scrollHeight - chat.clientHeight - chat.scrollTop <= 1;
-    const moving = () => touching || drag || smooth || glideFrame != null || now() <= gestureUntil;
+    // 滚轮与画面位移可以分批送达。只等同方向、尚未走完的那一段，不把
+    // 主线程忙过 300 毫秒当成松手，也不让一次旧手势放行之后的脚本跳转。
+    const pendingWheel = diff => wheel?.remaining && (diff === 0
+        || (diff * wheel.remaining > 0 && Math.abs(diff) <= Math.abs(wheel.remaining) + 3));
+    const moving = () => touching || drag || smooth || glideFrame != null || now() <= gestureUntil
+        || (wheel && waitingForWheel(chat.scrollTop));
     const retained = () => settings.steady || now() < openUntil;
     const tail = createTail(chat);
     const navigation = observeNavigation(chat, signal, () => {
@@ -94,7 +99,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         lastTop = chat.scrollTop;
         rememberMovement();
         onUpdate();
-    });
+    }, () => settings.steady && spot && !moving() && live());
     let sizes;
     const observed = new Set();
     function resized() {
@@ -221,7 +226,22 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         glideFrame = requestAnimationFrame(check);
     }
 
+    function cancelWheelFrame() {
+        if (wheelFrame != null) cancelAnimationFrame(wheelFrame);
+        wheelFrame = null;
+    }
+
+    function releaseWheel() {
+        cancelWheelFrame();
+        clearTimeout(idle);
+        wheel = null;
+        gestureUntil = 0;
+    }
+
     function cancelPendingInput() {
+        // 空闲计时器已经触发时，取消下一帧也必须收回这格的余量。
+        // 切出窗口前已滚动、但 scroll 还在排队的那一格仍可正常交付。
+        if (wheelFrame != null || (wheel && chat.scrollTop === lastTop)) releaseWheel();
         keyMove = null;
         cancelGlide();
     }
@@ -540,8 +560,8 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
             ? matchSpot(previous, c.chat, pending ? null : anchorItem, pending?.count ?? anchorCount) : null;
         // 松手后浏览器仍可能带着惯性往下走。只接续临时画面上尚在发生的真实手势。
         const glide = same && reloading && quiet.takeGlide?.();
-        const continued = same && !smooth && (moving() || touch || glide)
-            && { touching, drag, until: gestureUntil };
+        const continued = same && !smooth && (moving() || touch || glide || wheel?.remaining)
+            && { touching, drag, until: gestureUntil, wheel };
         interrupt(Boolean(continued));
         key = next;
         integrity = c.chatMetadata?.integrity;
@@ -593,6 +613,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
                 // 只保留这一次交接。若此时轻点停住，不再沿用松手时的旧计时器。
                 awaitGlide();
             } else {
+                wheel = continued.wheel;
                 gestureUntil = continued.until;
                 if (!touching && !drag) endSoon();
             }
@@ -660,12 +681,67 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         return tail > 0 && tail <= moved && moved + tail <= chat.clientHeight + 1;
     }
 
-    function finishMovement(event) {
+    // 表格收起时浏览器可能先压到新的底部，再把读者的上翻合进同一个
+    // scroll。上方内容也可能伸缩，所以只把确认过的位移加到原文锚点上。
+    function wheelReflow(top) {
+        if (!wheel?.pixels || wheel.remaining >= 0 || top >= lastTop || !settings.steady || !spot?.block) return;
+        const diff = top - lastTop;
+        // 分步滚动时，第一步也可能先于收起。后续位移与暂存部分刚好
+        // 合成一格时一起记下，即使马上切走也不用等 scrollend 才能保存。
+        if (wheel.deferred && Math.abs(diff + wheel.deferred - wheel.remaining) < 0.5) {
+            return { step: diff + wheel.deferred };
+        }
+        const end = chat.scrollHeight - chat.clientHeight;
+        if ((end === wheel.end && lastTop <= end) || end - top < 0.5) return;
+        const clip = Math.min(0, end - lastTop);
+        // 整格已走完后才收起，原生位置仍在可见范围内，不能重复扣除高度差。
+        if (!clip || Math.abs(diff - wheel.remaining) < 0.5) return { step: diff };
+        return { step: diff - clip, deferred: diff > wheel.remaining ? clip : 0 };
+    }
+
+    function waitingForWheel(top) {
+        return pendingWheel(wheelReflow(top)?.step ?? top - lastTop);
+    }
+
+    function reflowStep(step, c) {
+        relink(c.chat);
+        if (spot && scrollToSpot(chat, spot, false, tail, step)) appliedTop = chat.scrollTop;
+        wheel.end = chat.scrollHeight - chat.clientHeight;
+        return chat.scrollTop;
+    }
+
+    function consumeWheel(diff) {
+        if (!wheel || diff * wheel.remaining <= 0) return;
+        wheel.remaining = Math.abs(diff) + 0.5 >= Math.abs(wheel.remaining) ? 0 : wheel.remaining - diff;
+    }
+
+    function finishMovement(event, painted = false) {
         if (drag || touching) return;
         cancelGlide();
-        // 交还正文时旧定位的 scrollend 可能夹在新 wheel 和它的首次位移之间。
-        // 保留这次意图，等原生滚动或已有的空闲计时器结束，不代替浏览器补滚。
-        if (event?.type === 'scrollend' && wheel?.until > now() && chat.scrollTop === wheel.from) return;
+        if (wheel?.remaining && !document.hidden) {
+            // scrollend 可能早于最后一次 scroll，甚至属于上一格。已发生的
+            // 位移在收尾前记入当前画面，压底、重排仍由原来的检查处理。
+            if (quiet.active()) quiet.follow?.();
+            else if (chat.scrollTop !== lastTop && waitingForWheel(chat.scrollTop)) scrolled();
+            if (wheel?.remaining && !painted) {
+                gestureUntil = 0;
+                wheel.ended = true;
+                if (event?.type === 'scrollend') return;
+                // 主线程忙过整个计时窗口时，队列里可能还有旧帧。给合成
+                // 线程一次新的绘制机会，不按计时器或积压的帧补滚。
+                const resumed = now();
+                if (wheelFrame == null) wheelFrame = requestAnimationFrame(function settle(stamp) {
+                    if (stamp <= resumed && !document.hidden) {
+                        wheelFrame = requestAnimationFrame(settle);
+                        return;
+                    }
+                    wheelFrame = null;
+                    finishMovement(null, true);
+                });
+                return;
+            }
+        }
+        cancelWheelFrame();
         clearTimeout(idle);
         // 酒馆的 Ctrl + Shift 导航用 jQuery 逐帧赋值，每帧都可能触发 scrollend。
         if (now() < shortcutUntil) {
@@ -688,6 +764,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }
 
     function endSoon() {
+        cancelWheelFrame();
         clearTimeout(idle);
         idle = setTimeout(finishMovement, MOVE_MS);
     }
@@ -697,7 +774,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         // 同步处理这一次位移时共用酒馆上下文。下一次事件仍要核对当前聊天。
         const c = context();
         if (!live(c)) return;
-        const top = chat.scrollTop;
+        let top = chat.scrollTop;
         if (appliedTop != null && Math.abs(top - appliedTop) <= 1) {
             appliedTop = null;
             lastTop = top;
@@ -708,7 +785,8 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         if (Math.abs(diff) < 0.5) return;
         // 图片失效或折叠时，压底的 scroll 可能先于 ResizeObserver 到达。
         // 即使手指还按着，也不能把这次布局变化记成用户主动翻页。
-        if (diff < -1 && settings.steady && atEnd() && restore(true)) return;
+        const reflow = wheelReflow(top);
+        if (!reflow && diff < -1 && settings.steady && atEnd() && restore(true)) return;
         // 按键明确要求向上时，迟到的宿主跳底不属于本次翻页。
         if (keyMove && settings.steady && diff > 0
             && (keyMove.name === 'Home' || keyMove.name === 'PageUp' || keyMove.name === 'ArrowUp') && atEnd()) {
@@ -717,28 +795,44 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
             return;
         }
         const selecting = navigation.selecting(diff);
-        if (!moving() && !selecting && navigation.startsJump(lastTop, top)) {
+        let manualScroll = moving();
+        if (!manualScroll && !selecting && navigation.startsJump(lastTop, top)) {
             // 继续酒馆已经启动的动画，只在抵达时记位。
             wheel = null;
             intent();
-            smooth = true;
+            manualScroll = smooth = true;
         }
-        // 同一帧既有滚轮又有生成：不能把酒馆跳到底的位移当成读者翻页。
-        if (wheel && settings.steady && atEnd() && Math.abs(top - wheel.target) > 3 && now() < wheel.until) {
-            chat.scrollTop = wheel.target;
-            appliedTop = chat.scrollTop;
-        }
-        lastTop = chat.scrollTop;
-        if (moving()) {
+        if (manualScroll) {
             cancelGlide();
+            if (wheel) {
+                if (reflow) {
+                    if (reflow.deferred) wheel.deferred = reflow.deferred;
+                    top = reflowStep(reflow.step, c);
+                    consumeWheel(reflow.step);
+                } else {
+                    // 上翻刚离开底部一像素时也算上翻。只纠正向下抢到底的跳转。
+                    if (diff > 0 && settings.steady && diff > wheel.remaining + 3 && now() < wheel.until && atEnd()) {
+                        chat.scrollTop = lastTop + (wheel.pixels ? wheel.remaining : 0);
+                        appliedTop = top = chat.scrollTop;
+                    }
+                    consumeWheel(top - lastTop);
+                }
+            }
+            lastTop = top;
             if (!smooth) rememberMovement(null, c);
-            gestureUntil = now() + MOVE_MS;
-            endSoon();
+            if (wheel && !wheel.remaining && (wheel.ended || wheel.pixels)) releaseWheel();
+            else {
+                if (!wheel?.ended) gestureUntil = now() + MOVE_MS;
+                endSoon();
+            }
         } else if (selecting || (event?.isTrusted && navigation.fromFrame(diff))) {
+            lastTop = top;
             rememberMovement(null, c);
         } else if (retained()) {
+            // 此时仍要从上一个已确认位置判断方向，脚本写入不能变成下一格的起点。
             restore();
         } else {
+            lastTop = top;
             setSpot(capture(chat), c.chat);
         }
     }
@@ -872,15 +966,26 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     observeLayout();
     guardBottom(chat, signal, () => settings.steady && spot && now() > shortcutUntil && active(), navigation.written);
     // 连续重载时，前一次请求的延迟滚动可能落在临时画面上。只采纳有手势的位移。
-    quiet.motion?.(() => (touching || drag || now() <= gestureUntil) && (wheel || true));
+    quiet.motion?.((expected, top) => {
+        const diff = top - expected;
+        if (!touching && !drag && now() > gestureUntil && !pendingWheel(diff)) return false;
+        if (!wheel) return true;
+        const target = wheel.pixels ? expected + wheel.remaining : (wheel.remaining > 0 ? top : expected);
+        consumeWheel(diff);
+        return { target, until: wheel.until };
+    });
     listen(chat, 'wheel', event => {
         if (!event.deltaY || event.ctrlKey) return;
         // 连续滚轮时，合成线程可能已经移动了正文，紧接着才派发 wheel 和
         // scroll。起点只能用上次确认过的位置，否则整段上翻都会被算成零。
         intent(null, lastTop);
-        const unit = event.deltaMode === 1 ? 20 : event.deltaMode === 2 ? chat.clientHeight : 1;
-        const initial = wheel && wheel.until > now() ? wheel.target : chat.scrollTop;
-        wheel = { from: chat.scrollTop, target: Math.max(0, Math.min(chat.scrollHeight - chat.clientHeight, initial + event.deltaY * unit)), until: now() + 115 };
+        // CSS 缩放影响 scrollTop 的单位。按行或按页滚动时不知道真实像素数，
+        // 只用一屏作为等待范围，不拿猜测的行高替读者定位。
+        const delta = event.deltaMode ? Math.sign(event.deltaY) * chat.clientHeight : event.deltaY / (chat.currentCSSZoom || 1);
+        // 相对位移不会被重载或尾部空间回收改变。换向时立即丢弃原方向的余量。
+        const prior = wheel?.remaining * delta > 0 ? wheel.remaining : 0;
+        const pixels = !event.deltaMode && (!prior || wheel.pixels);
+        wheel = { remaining: prior + delta, pixels, end: chat.scrollHeight - chat.clientHeight, until: now() + 115 };
         endSoon();
     }, true);
     listen(chat, 'touchstart', event => {

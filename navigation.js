@@ -4,8 +4,9 @@
  * @param {HTMLElement} chat 聊天滚动区
  * @param {AbortSignal} signal 扩展生命周期
  * @param {Function} acceptFocus 立即接纳键盘聚焦造成的聊天区滚动
+ * @param {Function} hold 当前是否应该把正文留在原处
  */
-export function observeNavigation(chat, signal, acceptFocus) {
+export function observeNavigation(chat, signal, acceptFocus, hold) {
     let goals, press, key;
     const listen = (node, type, handler) => node.addEventListener(type, handler, { capture: true, passive: true, signal });
 
@@ -25,6 +26,7 @@ export function observeNavigation(chat, signal, acceptFocus) {
     });
     listen(document, 'focusin', event => {
         const action = key;
+        carry = null;
         key = null;
         const target = event.target;
         if (!action || !event.isTrusted || !chat.contains(target)) return;
@@ -56,17 +58,29 @@ export function observeNavigation(chat, signal, acceptFocus) {
     const frames = chat.getElementsByTagName?.('iframe');
     let height = 0, viewport = 0, writeFrame, observed, observer;
     let smoothUntil = 0;
+    let carry;
     const methods = new Map();
 
     function written(name, options) {
         if (!height) return;
+        const previous = carry;
+        carry = null;
         if (options?.behavior === 'smooth') {
             // 已经到底时再跳底不会产生 scrollend。空操作不能占用下一次滚轮。
             const from = chat.scrollTop;
             const to = Number(options.top) + (name === 'scrollBy' ? from : 0);
             const target = Math.max(0, Math.min(to, chat.scrollHeight - chat.clientHeight));
             if (!Number.isFinite(target) || Math.abs(target - from) <= 1) return;
-            smoothUntil = performance.now() + 1200;
+            const time = performance.now();
+            smoothUntil = time + 1200;
+            // 刚离开卡片时，外来平滑滚动的头几像素可能在 scroll 通知前显示。
+            // 等本次同步调用结束再判断，给酒馆 /chat-jump 留出标记目标的机会。
+            if (previous && time < previous.until + 100) queueMicrotask(() => {
+                if (smoothUntil !== time + 1200 || !hold?.() || chat.scrollTop !== from
+                    || chat.querySelector(':scope > .mes[mesid].flash.animated')) return;
+                smoothUntil = 0;
+                chat.scrollTo({ top: from, behavior: 'instant' });
+            });
         }
         if (writeFrame == null) writeFrame = requestAnimationFrame(() => { writeFrame = null; });
     }
@@ -75,6 +89,7 @@ export function observeNavigation(chat, signal, acceptFocus) {
         if (writeFrame != null) cancelAnimationFrame(writeFrame);
         writeFrame = null;
         height = viewport = smoothUntil = 0;
+        carry = null;
         observer?.disconnect();
         observed = null;
         for (const [name, method] of methods) if (chat[name] === method) delete chat[name];
@@ -113,8 +128,24 @@ export function observeNavigation(chat, signal, acceptFocus) {
     }
 
     function fromFrame(delta) {
-        if (!height || writeFrame != null || performance.now() < smoothUntil || !frames[0] || Math.abs(delta) > viewport
-            || chat.scrollHeight !== height || chat.clientHeight !== viewport || !document.hasFocus()) return false;
+        const time = performance.now();
+        if (!height || writeFrame != null || time < smoothUntil || !frames[0] || Math.abs(delta) > viewport
+            || chat.clientHeight !== viewport || !document.hasFocus()) return false;
+        // 状态卡可能在同一帧伸缩。高度变化本身不能否定上翻，压到新底部的情况除外。
+        if (chat.scrollHeight !== height && (delta > 0 || chat.scrollHeight - viewport - chat.scrollTop <= 1)) return false;
+        // 小卡片刚被滚出视口时，同一段滚动仍可能由原内页交给外层。
+        // 只接续紧挨着的同向位移，脚本定位或外层收到新的滚轮就撤销。
+        const previous = carry;
+        carry = null;
+        if (previous && time < previous.until && delta * previous.delta > 0 && chat.contains(previous.frame)) {
+            if (previous.ended) {
+                const count = Math.round(previous.delta / delta);
+                return count >= 1 && Math.abs(previous.delta - count * delta) <= 1;
+            }
+            previous.until = time + 100;
+            carry = previous;
+            return true;
+        }
         // 用滚动前的位置检查可见性，滚轮可能刚好把小卡片移出屏幕。
         const box = chat.getBoundingClientRect();
         const top = box.top + chat.clientTop - delta;
@@ -123,12 +154,25 @@ export function observeNavigation(chat, signal, acceptFocus) {
             if (!rect.width || !rect.height || rect.bottom <= top || rect.top >= top + viewport
                 || rect.right <= box.left || rect.left >= box.right || !frame.closest('.mes_text')) continue;
             const css = getComputedStyle(frame);
-            if (css.pointerEvents !== 'none' && css.visibility === 'visible') return true;
+            if (css.pointerEvents !== 'none' && css.visibility === 'visible') {
+                if (rect.bottom <= top + delta || rect.top >= top + delta + viewport) {
+                    carry = { frame, delta, until: time + 100 };
+                }
+                return true;
+            }
         }
         return false;
     }
+    listen(chat, 'wheel', () => { carry = null; });
     listen(chat, 'load', event => { if (event.target.tagName === 'IFRAME') layout(); });
-    listen(chat, 'scrollend', () => { smoothUntil = 0; });
+    listen(chat, 'scrollend', () => {
+        smoothUntil = 0;
+        if (!carry) return;
+        // 桌面浏览器可能已经把下一格也发给了刚离屏的卡片。
+        // 结束后只再接一格紧邻、同向的位移。前一次可能合并了多格。
+        carry.ended = true;
+        carry.until = Math.min(carry.until, performance.now() + 16);
+    });
     signal.addEventListener('abort', releaseFrames, { once: true });
 
     // /chat-jump 及其别名在启动平滑滚动后高亮目标行。连续跳到同一行时，
@@ -167,7 +211,7 @@ export function observeNavigation(chat, signal, acceptFocus) {
         });
     }
     // 第一次按正文会使原先聚焦的发送框失焦，只有整个窗口失焦才算中断。
-    listen(window, 'blur', event => { if (event.target === window) press = null; });
+    listen(window, 'blur', event => { if (event.target === window) press = carry = null; });
 
     function selecting(delta) {
         if (!press) return false;
@@ -177,5 +221,5 @@ export function observeNavigation(chat, signal, acceptFocus) {
         return delta > 0 ? press.y >= box.bottom - 4 : press.y <= box.top + 4;
     }
 
-    return { layout, written, fromFrame, startsJump, jumping: () => Boolean(goals?.length), arrived, selecting, reset() { goals = press = key = null; } };
+    return { layout, written, fromFrame, startsJump, jumping: () => Boolean(goals?.length), arrived, selecting, reset() { goals = press = key = carry = null; } };
 }
