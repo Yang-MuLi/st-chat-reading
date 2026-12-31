@@ -8,6 +8,7 @@ const FRAME_MAX_CSS = 200_000;
 const FRAME_MAX_IMG = 512;
 const BATCH = 48;
 const LOCAL_STYLES = /\/(?:style|st-tailwind|toggle-dependent|mobile-styles|user|fontawesome\.min|solid\.min|bright\.min|guards)\.css$/;
+const VUE_SCOPED = /\[data-v-[0-9a-f]+\]/;
 const UNSAFE_CSS = /^@import|image-set\s*\(|:host/i;
 // 仅放行样式中内联的 base64 静态图片数据（如主题图标遮罩），不产生任何网络请求或脚本执行。
 const SAFE_DATA_URL = /url\(\s*(?:"data:image\/(?:svg\+xml|png|jpe?g|webp|gif|avif);base64,[A-Za-z0-9+/=\s]+"|'data:image\/(?:svg\+xml|png|jpe?g|webp|gif|avif);base64,[A-Za-z0-9+/=\s]+'|data:image\/(?:svg\+xml|png|jpe?g|webp|gif|avif);base64,[A-Za-z0-9+/=]+)\s*\)/gi;
@@ -58,6 +59,28 @@ function collectRules(rule, out, rewrite, onImport) {
     if (inner.length) out.push(`${rewrite(header)} {\n${inner.join('\n')}\n}`);
 }
 
+function isHeadStyle(style) {
+    const node = style?.ownerNode;
+    if (!node || style.href || style.disabled || node.localName !== 'style' || !document.head?.contains(node)) return false;
+    return Boolean(node.id) || !VUE_SCOPED.test(node.textContent);
+}
+
+function styleSignature() {
+    const parts = [];
+    for (const style of document.styleSheets) {
+        if (isHeadStyle(style)) parts.push(`${style.ownerNode.id}:${style.ownerNode.textContent}`);
+    }
+    const adopted = document.adoptedStyleSheets;
+    if (adopted?.length) {
+        for (let i = 0; i < adopted.length; i++) {
+            let count = 0;
+            try { count = adopted[i].cssRules.length; } catch {}
+            parts.push(`adopted:${i}:${count}`);
+        }
+    }
+    return parts.join('\0');
+}
+
 // 表格会在整个 document 里找 .last_mes 和表格 ID。影子树保留原生滚动，
 // 又让任何查询真实消息的扩展都看不见旧楼层。只复用已加载的样式规则。
 function viewStyles() {
@@ -70,8 +93,8 @@ function viewStyles() {
     };
     function include(style) {
         if (style?.disabled) return;
-        const isTheme = !style.href && style.ownerNode?.id === 'custom-style';
-        if (!isTheme) {
+        const isInlineHead = isHeadStyle(style);
+        if (!isInlineHead) {
             if (!style.href) return;
             const url = new URL(style.href);
             if (url.origin !== location.origin || !LOCAL_STYLES.test(url.pathname)) return;
@@ -83,6 +106,16 @@ function viewStyles() {
         }
     }
     for (const style of document.styleSheets) include(style);
+    if (document.adoptedStyleSheets) {
+        for (const style of document.adoptedStyleSheets) {
+            if (style?.disabled) continue;
+            try {
+                for (const rule of style.cssRules) collectRules(rule, rules, rewriteCss);
+            } catch {
+                // 跳过不可读的采用样式表。
+            }
+        }
+    }
     // 兜底酒馆助手等外部扩展用 Tailwind hidden! 类隐藏的原始代码块，避免静默画面露出源码。
     rules.push('.hidden\\! { display: none !important; }');
     rules.push('* { animation: none !important; transition: none !important; pointer-events: none !important; }');
@@ -1197,10 +1230,10 @@ export function createQuiet(chat, settings, signal) {
                 if (index >= 0) rows.splice(index, 1);
                 bridge.remove();
             }
-            const nextCustomCss = document.getElementById('custom-style')?.textContent ?? null;
-            if (!sheet || customCss !== nextCustomCss) {
+            const nextStyleSig = styleSignature();
+            if (!sheet || customCss !== nextStyleSig) {
                 sheet = viewStyles();
-                customCss = nextCustomCss;
+                customCss = nextStyleSig;
             }
             const oldCount = Number(last.getAttribute('mesid')) + 1;
             const view = makeView(chat, rows, {
