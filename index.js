@@ -67,22 +67,34 @@ export async function activate() {
     const generation = trackGeneration(reader, settings);
     // 核心的作者注释在扩展之后初始化，会给群聊补齐五个默认字段。
     // 等核心注册完再排到队尾，避免把这一步误判为本机尚未保存的修改。
-    const afterChange = () => { if (!signal.aborted) reader.loaded(); };
+    const afterChange = () => { if (!signal.aborted && !deferredOpen) reader.loaded(); };
+    let deferredOpen = false;
+    function completeOpen(callLoaded = false) {
+        deferredOpen = false;
+        if (signal.aborted) return;
+        // 超时或切到后台时旧画面已撤，迟到的自动点击仍应让出焦点。
+        // 主动打开同名聊天没有持有重载锁，电脑上仍照常聚焦。
+        background = Boolean(quiet.reloading?.());
+        const restored = quiet.opened();
+        swipes();
+        reader.opened(restored, quiet.delta(), true);
+        if (callLoaded) reader.loaded();
+    }
     const listeners = [
         [events.APP_INITIALIZED, () => {
             eventSource.makeLast(events.CHAT_CHANGED, afterChange);
             reader.observeLayout();
         }],
         [events.CHAT_CHANGED, async () => {
+            deferredOpen = false;
             generation.cancel();
             const pending = reader.prepareHistory();
             if (pending && !await pending) return;
-            // 超时或切到后台时旧画面已撤，迟到的自动点击仍应让出焦点。
-            // 主动打开同名聊天没有持有重载锁，电脑上仍照常聚焦。
-            background = Boolean(quiet.reloading?.());
-            const restored = quiet.opened();
-            swipes();
-            reader.opened(restored, quiet.delta(), true);
+            if (quiet.waitFrames?.(() => completeOpen(true))) {
+                deferredOpen = true;
+                return;
+            }
+            completeOpen(false);
         }, true],
         [events.CHAT_LOADED, guardComposer(settings, signal, () => background), true],
         [events.CHAT_RENAMED, reader.renamed],
@@ -101,6 +113,7 @@ export async function activate() {
     }, first]);
 
     signal.addEventListener('abort', () => {
+        deferredOpen = false;
         generation.cancel();
         releaseMeasurements();
         eventSource.removeListener(events.CHAT_CHANGED, afterChange);

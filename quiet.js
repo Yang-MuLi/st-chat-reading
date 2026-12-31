@@ -16,10 +16,14 @@ const TEXT_TAGS = /^(?:div|span|p|br|hr|a|i|b|em|strong|u|s|small|q|sub|sup|code
 const FRAME_TAGS = /^(?:div|span|p|br|hr|a|i|b|em|strong|u|s|small|q|sub|sup|code|pre|blockquote|h[1-6]|ol|ul|li|dl|dt|dd|table|thead|tbody|tfoot|tr|td|th|caption|details|summary|mark|ruby|rt|rp|del|ins|kbd|wbr|section|article|aside|nav|main|header|footer|figure|figcaption|font|button|label|input)$/;
 const DISPLAY_ATTRS = /^(?:class|id|hidden|open|dir|lang|start|colspan|rowspan|is_user|is_system|ch_name|bookmark_link|data-has-content|data-state|data-media-display|data-reasoning-state)$/;
 const FRAME_ATTRS = /^(?:class|id|role|hidden|open|dir|lang|start|colspan|rowspan|type|checked|disabled|aria-checked|aria-expanded|aria-pressed|aria-hidden|aria-label|data-[a-z0-9_-]+)$/i;
+const FRAME_DATA_ATTR = /^data-(?!stcr-|th-)[a-z0-9_-]+$/i;
 const DISPLAY_STYLES = ['display', 'visibility', 'opacity', 'color', 'width', 'height', 'maxWidth', 'maxHeight'];
 
 const hasUnsafeCss = css => UNSAFE_CSS.test(css) || (/url\s*\(/i.test(css) && /url\s*\(/i.test(css.replace(SAFE_DATA_URL, '')));
-const rewriteCss = css => css.replace(/#chat(?![\w-])/g, '#st-cr-quiet-list').replace(/(?<![\w.-])img\b/g, 'canvas');
+const rewriteCss = css => css
+    .replace(/#chat(?![\w-])/g, '#st-cr-quiet-list')
+    .replace(/(?<![\w.-])img\b/g, 'canvas')
+    .replace(/(?<![\w.-])iframe(?![\w-])/gi, '[data-stcr-quiet-media="iframe"]');
 const rewriteFrameCss = css => css
     .replace(/:root(?![\w-])/g, '.st-cr-frame-root')
     .replace(/(?<![\w.#-])html(?![\w-])/gi, '.st-cr-frame-root')
@@ -517,19 +521,34 @@ function holdImage(image, box, held, intrinsic) {
 }
 
 // 重载后酒馆助手在 CHAT_LOADED 才异步挂载前端 iframe，首帧会先按默认 150px 渲染，
-// 且子文档和外挂主题样式需要数百毫秒才绘制完成。临时沿用旧高度并覆盖静态快照，
-// 等新框架加载稳定后一次性撤去遮罩，避免折叠栏和面板白屏、闪粉或跳动。
-function holdFrame(iframe, height, held, snap, cover) {
+// 且子文档和外挂主题样式需要数百毫秒才绘制完成。临时沿用旧高度、状态属性并覆盖静态快照，
+// 等新框架加载稳定后一次性撤去遮罩，避免折叠栏和面板白屏、闪粉、间距突现或高度抖动。
+function holdFrame(iframe, height, held, snap, cover, dataAttrs) {
     if (!iframe || !height) return;
     let ownsHeight = !iframe.style.height;
     if (ownsHeight) iframe.style.height = height;
-    const render = iframe.parentElement;
-    let positioned = false;
-    if (cover && render) {
-        if (getComputedStyle(render).position === 'static') {
-            render.style.position = 'relative';
-            positioned = true;
+    const addedAttrs = [];
+    if (dataAttrs?.length) {
+        for (const [name, value] of dataAttrs) {
+            if (!iframe.hasAttribute(name)) {
+                iframe.setAttribute(name, value);
+                addedAttrs.push([name, value]);
+            }
         }
+    }
+    const render = iframe.parentElement;
+    let lockedRender = null;
+    if (cover && render) {
+        const prevPos = render.style.position;
+        const prevHeight = render.style.height;
+        const prevOverflow = render.style.overflow;
+        const setPos = getComputedStyle(render).position === 'static';
+        if (setPos) render.style.position = 'relative';
+        // 子文档尚未完成加载与外挂染色前，自适应脚本可能写入临时的未染色高度引起整页微抖。
+        // 遮罩覆盖期间先锁住容器高度，稳定后一次性交还给新 iframe 的最终高度。
+        render.style.height = height;
+        render.style.overflow = 'hidden';
+        lockedRender = { setPos, prevPos, prevHeight, prevOverflow };
         Object.assign(cover.style, {
             position: 'absolute', inset: '0', width: '100%', height: '100%',
             margin: '0', zIndex: '2', overflow: 'hidden', pointerEvents: 'none',
@@ -545,8 +564,12 @@ function holdFrame(iframe, height, held, snap, cover) {
             cover.remove();
             cover = null;
         }
-        if (positioned && render?.style.position === 'relative') render.style.position = '';
-        positioned = false;
+        if (lockedRender && render) {
+            if (lockedRender.setPos && render.style.position === 'relative') render.style.position = lockedRender.prevPos;
+            if (render.style.height === height) render.style.height = lockedRender.prevHeight;
+            if (render.style.overflow === 'hidden') render.style.overflow = lockedRender.prevOverflow;
+            lockedRender = null;
+        }
         render?.removeEventListener('pointerdown', dropCover, true);
     };
     if (cover && render) render.addEventListener('pointerdown', dropCover, { capture: true, once: true });
@@ -577,7 +600,12 @@ function holdFrame(iframe, height, held, snap, cover) {
         iframe.removeEventListener('load', onLoad);
         iframe.removeEventListener('error', onError);
         dropCover();
-        if (revert && ownsHeight && iframe.style.height === height) iframe.style.height = '';
+        if (revert) {
+            if (ownsHeight && iframe.style.height === height) iframe.style.height = '';
+            for (const [name, value] of addedAttrs) {
+                if (iframe.getAttribute(name) === value) iframe.removeAttribute(name);
+            }
+        }
         if (!iframe.isConnected && snap) return snap;
     }
 }
@@ -652,26 +680,30 @@ function makeView(chat, rows, { sheet, spot, selection, barStyle, progress, boxe
             const box = boxes?.get(source);
             if (!box) return;
             let snap = null;
+            const dataAttrs = [];
             if (tag === 'iframe' && source.parentElement?.classList.contains('TH-render')) {
                 snap = snaps?.get(source) ?? carriedFrames?.get(source) ?? null;
+                for (let i = 0; i < source.attributes.length; i++) {
+                    const { name, value } = source.attributes[i];
+                    if (FRAME_DATA_ATTR.test(name)) dataAttrs.push([name, value]);
+                }
                 const row = source.closest('.mes[mesid]');
                 const text = source.closest('.mes_text');
                 if (row && text) {
-                    const render = source.parentElement;
-                    const slot = Array.prototype.indexOf.call(text.querySelectorAll('.TH-render'), render);
-                    const pre = render.querySelector(':scope > pre');
-                    const preIndex = pre ? Array.prototype.indexOf.call(text.querySelectorAll('pre'), pre) : -1;
-                    if (slot >= 0) frames.push({ row, slot, preIndex, preLen: pre?.textContent.length ?? 0, height: box.height, box, snap });
+                    const slot = Array.prototype.indexOf.call(text.querySelectorAll('.TH-render'), source.parentElement);
+                    if (slot >= 0) frames.push({ row, slot, height: box.height, box, snap, dataAttrs });
                 }
             }
             if (snap) {
                 const gap = buildFrameCover(snap, box);
                 gap.dataset.stcrQuietMedia = tag;
+                for (const [name, value] of dataAttrs) gap.setAttribute(name, value);
                 parent.append(gap);
                 return;
             }
             const gap = document.createElement('span');
             gap.dataset.stcrQuietMedia = tag;
+            for (const [name, value] of dataAttrs) gap.setAttribute(name, value);
             Object.assign(gap.style, box, { visibility: 'hidden', overflow: 'hidden', boxSizing: 'border-box', flex: 'none' });
             // 酒馆原样式只在 :has(.mes_video[src]) 时展开容器。这里绝不设置 src。
             if (tag === 'video' && parent.classList.contains('mes_video_container')) parent.style.display = 'flex';
@@ -817,40 +849,14 @@ function makeView(chat, rows, { sheet, spot, selection, barStyle, progress, boxe
             if (!text) continue;
             let slots = byText.get(text);
             if (!slots) byText.set(text, slots = new Map());
-            slots.set(info.slot, { ...info, pre: null, prevDisplay: '', prevPriority: '', cover: null });
+            slots.set(info.slot, info);
         }
         for (const [text, slots] of byText) {
             let obs, timer;
-            const restorePre = entry => {
-                if (!entry.pre) return;
-                if (entry.prevDisplay) entry.pre.style.setProperty('display', entry.prevDisplay, entry.prevPriority);
-                else entry.pre.style.removeProperty('display');
-                entry.pre = null;
-            };
-            // CHAT_CHANGED 早于 CHAT_LOADED，这几十到上百毫秒内原始 HTML 代码块尚未被酒馆助手折叠。
-            // 同步先用静态快照顶替该代码块，既阻止源码闪屏与页面暴涨，也让阅读定位按真实高度落位。
-            const pres = text.querySelectorAll('pre');
-            for (const entry of slots.values()) {
-                if (entry.preIndex < 0) continue;
-                const pre = pres[entry.preIndex];
-                if (!pre || pre.closest('.TH-render')) continue;
-                if (Math.abs(pre.textContent.length - entry.preLen) > Math.max(64, entry.preLen * 0.25)) continue;
-                entry.pre = pre;
-                entry.prevDisplay = pre.style.getPropertyValue('display');
-                entry.prevPriority = pre.style.getPropertyPriority('display');
-                pre.style.setProperty('display', 'none', 'important');
-                entry.cover = buildFrameCover(entry.snap, entry.box);
-                pre.after(entry.cover);
-            }
             function done() {
                 clearTimeout(timer);
                 obs?.disconnect();
                 watches.delete(done);
-                for (const entry of slots.values()) {
-                    restorePre(entry);
-                    entry.cover?.remove();
-                    entry.cover = null;
-                }
             }
             const apply = () => {
                 const renders = text.querySelectorAll('.TH-render');
@@ -860,10 +866,8 @@ function makeView(chat, rows, { sheet, spot, selection, barStyle, progress, boxe
                     const iframe = renders[i].querySelector(':scope > iframe');
                     if (!iframe) continue;
                     slots.delete(i);
-                    restorePre(entry);
-                    const cover = entry.cover ?? (entry.snap ? buildFrameCover(entry.snap, entry.box) : null);
-                    entry.cover = null;
-                    holdFrame(iframe, entry.height, held, entry.snap, cover);
+                    const cover = entry.snap ? buildFrameCover(entry.snap, entry.box) : null;
+                    holdFrame(iframe, entry.height, held, entry.snap, cover, entry.dataAttrs);
                 }
                 if (!slots.size || !text.isConnected) done();
             };
@@ -949,7 +953,20 @@ function makeView(chat, rows, { sheet, spot, selection, barStyle, progress, boxe
         const matched = matchRow(originals.get(line.row), target);
         return matched && messageAt(chat, matched.id) ? matched : null;
     }
-    return { host, align, extend, paint, earlier, reopen, capture, reserveImages, reserveFrames, reading: () => readingLine(list, chat.getBoundingClientRect().top + chat.clientTop) };
+    function expectedFrames() {
+        let count = 0;
+        const matched = new Map();
+        for (const { row } of frames) {
+            if (!matched.has(row)) {
+                const position = matchRow(row);
+                matched.set(row, Boolean(position && messageAt(chat, position.id)));
+            }
+            if (matched.get(row)) count++;
+        }
+        return count;
+    }
+
+    return { host, align, extend, paint, earlier, reopen, capture, reserveImages, reserveFrames, expectedFrames, reading: () => readingLine(list, chat.getBoundingClientRect().top + chat.clientTop) };
 }
 
 // 表格扩展在 CHAT_CHANGED 之后异步补上折叠栏。它回来前沿用同样高度，
@@ -1019,7 +1036,7 @@ function restoreSelection(chat, selectionMark) {
  */
 export function createQuiet(chat, settings, signal) {
     let core, user, key, sheet, customCss, pending, selection, spot, bridge, barStyle;
-    let motion, media, movedSpot, tableExpired;
+    let motion, media, movedSpot, tableExpired, waitReady;
     const measured = new WeakSet();
     const items = new WeakMap();
     const heldImages = new Map();
@@ -1046,12 +1063,20 @@ export function createQuiet(chat, settings, signal) {
     }
 
     function reloading() {
-        return core?.reloadChatMutex?.isBusy === true && sameChat();
+        return (core?.reloadChatMutex?.isBusy === true || Boolean(waitReady)) && sameChat();
     }
 
     const valid = () => !document.hidden && reloading();
 
+    function cancelWait() {
+        if (!waitReady) return;
+        clearTimeout(waitReady.timer);
+        waitReady.obs.disconnect();
+        waitReady = null;
+    }
+
     function finish() {
+        cancelWait();
         if (pending) {
             clearTimeout(pending.timer);
             cancelAnimationFrame(pending.frame);
@@ -1255,6 +1280,34 @@ export function createQuiet(chat, settings, signal) {
         }
     }
 
+    // 酒馆助手在 CHAT_LOADED（及微任务）后才把原始代码块包成 .TH-render 并挂载 iframe。
+    // 含前端卡片的同聊重载短暂保留静默画面，等新楼层全部内嵌页挂载就绪再一次性交接，
+    // 既杜绝源码空档与思考栏空白，也避免定位锚点在 .TH-render 尚未生成时误清尾部留白。
+    function waitFrames(onReady) {
+        cancelWait();
+        if (!pending || !valid()) return false;
+        const needed = pending.expectedFrames?.() ?? 0;
+        if (!needed) return false;
+        const ready = () => chat.querySelectorAll(':scope > .mes .TH-render > iframe').length >= needed;
+        if (ready()) return false;
+        let done = false;
+        const settle = () => {
+            if (done || !waitReady) return;
+            done = true;
+            clearTimeout(waitReady.timer);
+            waitReady.obs.disconnect();
+            onReady();
+            cancelWait();
+        };
+        const obs = new MutationObserver(() => {
+            if (!pending || !sameChat() || document.hidden || ready()) settle();
+        });
+        const timer = setTimeout(settle, 400);
+        waitReady = { obs, timer };
+        obs.observe(chat, { childList: true, subtree: true });
+        return true;
+    }
+
     function opened() {
         const same = Boolean(pending && valid() && chat.querySelector(':scope > .mes'));
         const target = same && reveal();
@@ -1352,6 +1405,6 @@ export function createQuiet(chat, settings, signal) {
         return result;
     }
 
-    return { opened, reloading, refresh, realign, follow, active: () => Boolean(pending), delta: () => delta, takeSpot, takeGlide, earlier: () => pending?.earlier() ?? 0,
+    return { opened, waitFrames, reloading, refresh, realign, follow, active: () => Boolean(pending), delta: () => delta, takeSpot, takeGlide, earlier: () => pending?.earlier() ?? 0,
         track, motion: read => { motion = read; }, onTableExpire: callback => { tableExpired = callback; }, stop };
 }
