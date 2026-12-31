@@ -1,7 +1,8 @@
 import { blockKey, conversation, crossing, identify, latest, lineDelta, linePosition, matchSpot, messageAt, resolveBlock, visibleLine } from './anchors.js';
 
 const MAX_WAIT = 6000;
-const FRAME_WAIT = 2200;
+const FRAME_WAIT = 5000;
+const FRAME_MOUNT_WAIT = 1500;
 const FRAME_SETTLE = 260;
 const FRAME_MAX_NODES = 600;
 const FRAME_MAX_CSS = 200_000;
@@ -302,6 +303,10 @@ function watchMedia(chat) {
         };
         state.onLoad = () => {
             attachDoc();
+            if (!snaps.has(iframe)) {
+                const snap = snapshotFrame(iframe);
+                if (snap) snaps.set(iframe, snap);
+            }
             scheduleSnap(iframe, 200);
         };
         state.attrObs = new MutationObserver(() => scheduleSnap(iframe, 120));
@@ -581,15 +586,23 @@ function holdFrame(iframe, height, held, snap, cover, dataAttrs) {
     });
     observer.observe(iframe, { attributes: true, attributeFilter: ['style'] });
     const onLoad = () => {
+        if (settled) return;
         settled = true;
         // 正常加载后交由 iframe 内部脚本与外挂主题接管，短暂稳定后撤去覆盖层。
         clearTimeout(timer);
         timer = setTimeout(() => release(false), cover ? FRAME_SETTLE : 180);
     };
     const onError = () => release(true);
-    let timer = setTimeout(() => release(!settled), FRAME_WAIT);
+    // 慢外链（如 CDN 字体/样式表）或 loading="lazy" 离屏框架可能晚于超时才触发 load；
+    // 超时仅撤去遮罩，不把高度回撤成默认 150px、也不移除已承接的状态属性，避免突然撑出白块。
+    let timer = setTimeout(() => release(false), FRAME_WAIT);
     iframe.addEventListener('load', onLoad, { once: true });
     iframe.addEventListener('error', onError, { once: true });
+    try {
+        if (iframe.contentDocument?.readyState === 'complete' && iframe.contentDocument.body?.childElementCount) onLoad();
+    } catch {
+        // 跨域框架按事件或超时处理。
+    }
     const clear = () => release(!settled);
     held.set(iframe, clear);
     function release(revert) {
@@ -1302,7 +1315,7 @@ export function createQuiet(chat, settings, signal) {
         const obs = new MutationObserver(() => {
             if (!pending || !sameChat() || document.hidden || ready()) settle();
         });
-        const timer = setTimeout(settle, 400);
+        const timer = setTimeout(settle, FRAME_MOUNT_WAIT);
         waitReady = { obs, timer };
         obs.observe(chat, { childList: true, subtree: true });
         return true;
