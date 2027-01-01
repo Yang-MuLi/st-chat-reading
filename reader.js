@@ -576,16 +576,24 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         });
     }
 
-    function opened(reloading = false, delta = 0, first = false) {
+    // 等卡片期间 reloadCurrentChat 可能已经返回。交接记录只交给本次打开，
+    // 真正落位时仍要核对手势、会话和消息。
+    function prepareOpen() {
+        const transfer = handoff;
+        return transfer ? (restored, delta, first) => opened(restored, delta, first, transfer) : opened;
+    }
+
+    function opened(reloading = false, delta = 0, first = false, transfer = handoff) {
         const c = context();
         const next = conversation(c);
         const last = latest(chat);
         const same = next && next === key;
-        const transferring = same && handoff?.key === next;
+        const transferring = same && transfer?.key === next;
         const moved = same && reloading && quiet.takeSpot?.();
-        const incoming = !moved && transferring && handoff.ticket === revision && Math.abs(delta) <= 1
-            && c.chat.length >= (handoff.record.spot.count ?? 0) && handoff.integrity === c.chatMetadata?.integrity
-            && exactMatch(handoff.record.spot, c.chat) && handoff.record.spot;
+        const incoming = !moved && transferring && transfer.ticket === revision && Math.abs(delta) <= 1
+            && !document.hidden && !composing && !moving() && !selected(chat) && settings.sync && settings.remember && settings.silent
+            && c.chat.length >= (transfer.record.spot.count ?? 0) && transfer.integrity === c.chatMetadata?.integrity
+            && exactMatch(transfer.record.spot, c.chat) && transfer.record.spot;
         const pending = unloaded?.ticket === revision ? unloaded.target : null;
         const previous = pending ?? (spot && anchorItem && identify(spot, c.chat, anchorItem));
         const candidate = !same && key && next && previous && integrity && integrity === c.chatMetadata?.integrity
@@ -622,7 +630,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         // 刚读取的进度也进了本机缓存。交接在途时，不得从这里绕过上面的二次核对。
         const stored = !transferring && !prior && settings.remember && chooseRecord(sync.local(key), localVersion(lastVersion(c)), c.chat);
         const target = moved || incoming || prior || matchSpot(stored?.spot, c.chat);
-        if (incoming) remoteAt = handoff.record.time;
+        if (incoming) remoteAt = transfer.record.time;
         else if (stored && target) remoteAt = stored.time;
         const deferred = target && !messageAt(chat, target.id);
         manual = Boolean(target && !deferred && (incoming || manual || stored));
@@ -1134,7 +1142,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }, { once: true });
 
     return {
-        opened, loaded, renamed, observeLayout, prepareHistory, interrupt, reset, beforeGeneration, swiped, changed, generated: changed, showReply,
+        opened, loaded, renamed, observeLayout, prepareHistory, prepareOpen, interrupt, reset, beforeGeneration, swiped, changed, generated: changed, showReply,
         settleGeneration: schedule, navigate, destinations, keepPosition, optionsChanged,
         isReading: () => Boolean(manual && spot),
     };

@@ -69,17 +69,6 @@ export async function activate() {
     // 等核心注册完再排到队尾，避免把这一步误判为本机尚未保存的修改。
     const afterChange = () => { if (!signal.aborted && !deferredOpen) reader.loaded(); };
     let deferredOpen = false;
-    function completeOpen(callLoaded = false) {
-        deferredOpen = false;
-        if (signal.aborted) return;
-        // 超时或切到后台时旧画面已撤，迟到的自动点击仍应让出焦点。
-        // 主动打开同名聊天没有持有重载锁，电脑上仍照常聚焦。
-        background = Boolean(quiet.reloading?.());
-        const restored = quiet.opened();
-        swipes();
-        reader.opened(restored, quiet.delta(), true);
-        if (callLoaded) reader.loaded();
-    }
     const listeners = [
         [events.APP_INITIALIZED, () => {
             eventSource.makeLast(events.CHAT_CHANGED, afterChange);
@@ -90,11 +79,21 @@ export async function activate() {
             generation.cancel();
             const pending = reader.prepareHistory();
             if (pending && !await pending) return;
-            if (quiet.waitFrames?.(() => completeOpen(true))) {
-                deferredOpen = true;
-                return;
-            }
-            completeOpen(false);
+            // CHAT_LOADED 会先于慢卡片触发。此时就记下重载状态，避免自动点击抢焦点。
+            // 主动打开同名聊天没有持有重载锁，电脑仍照常聚焦。
+            background = Boolean(quiet.reloading?.());
+            const open = reader.prepareOpen?.() ?? reader.opened;
+            const complete = () => {
+                const delayed = deferredOpen;
+                deferredOpen = false;
+                if (signal.aborted) return;
+                const restored = quiet.opened();
+                swipes();
+                open(restored, quiet.delta(), true);
+                if (delayed) reader.loaded();
+            };
+            deferredOpen = Boolean(quiet.waitFrames?.(complete));
+            if (!deferredOpen) complete();
         }, true],
         [events.CHAT_LOADED, guardComposer(settings, signal, () => background), true],
         [events.CHAT_RENAMED, reader.renamed],
