@@ -5,6 +5,8 @@ import { observeNavigation } from './navigation.js';
 const context = () => SillyTavern.getContext();
 const OPEN_MS = 1600;
 const MOVE_MS = 300;
+const WHEEL_TAIL_MS = 160;
+const WHEEL_STALE_END_MS = 80;
 const SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' ']);
 const HISTORY_BATCH = 64;
 const HISTORY_MIN_BATCH = 6;
@@ -63,7 +65,8 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     let originItem = null;
     let anchorItem = null;
     let anchorCount = 0;
-    let frame, glideFrame, wheelFrame, idle, focusTimer, wheel, touch, touching, drag, smooth;
+    let frame, glideFrame, wheelFrame, scriptWriteFrame, idle, focusTimer, wheel, touch, touching, drag, smooth;
+    let internalWrite = false;
     let gestureUntil = 0;
     let keyMove = null;
     let shortcutUntil = 0;
@@ -342,6 +345,8 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         wheel = appliedTop = null;
         clearTimeout(idle);
         clearTimeout(focusTimer);
+        if (scriptWriteFrame != null) cancelAnimationFrame(scriptWriteFrame);
+        scriptWriteFrame = null;
         if (frame != null) cancelAnimationFrame(frame);
         frame = null;
         avatarHeight = null;
@@ -824,27 +829,32 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     function finishMovement(event, painted = false) {
         if (drag || touching) return;
         cancelGlide();
-        if (wheel?.remaining && !document.hidden) {
-            // scrollend 可能早于最后一次 scroll，甚至属于上一格。已发生的
-            // 位移在收尾前记入当前画面，压底、重排仍由原来的检查处理。
-            if (quiet.active()) quiet.follow?.();
-            else if (chat.scrollTop !== lastTop && waitingForWheel(chat.scrollTop)) scrolled();
-            if (wheel?.remaining && !painted) {
-                gestureUntil = 0;
-                wheel.ended = true;
-                if (event?.type === 'scrollend') return;
-                // 主线程忙过整个计时窗口时，队列里可能还有旧帧。给合成
-                // 线程一次新的绘制机会，不按计时器或积压的帧补滚。
-                const resumed = now();
-                if (wheelFrame == null) wheelFrame = requestAnimationFrame(function settle(stamp) {
-                    if (stamp <= resumed && !document.hidden) {
-                        wheelFrame = requestAnimationFrame(settle);
-                        return;
-                    }
-                    wheelFrame = null;
-                    finishMovement(null, true);
-                });
-                return;
+        if (wheel && !document.hidden) {
+            // 连续滚轮或刚换方向时，上一格平滑动画迟到的 scrollend 可能落在这一格 wheel 之后。
+            // 忽略这份旧结束事件，避免清零新一格的手势窗口导致平滑尾帧或换向残余被抽回。
+            if (event?.type === 'scrollend' && now() - wheel.at < WHEEL_STALE_END_MS) return;
+            if (wheel.remaining) {
+                // scrollend 可能早于最后一次 scroll，甚至属于上一格。已发生的
+                // 位移在收尾前记入当前画面，压底、重排仍由原来的检查处理。
+                if (quiet.active()) quiet.follow?.();
+                else if (chat.scrollTop !== lastTop && waitingForWheel(chat.scrollTop)) scrolled();
+                if (wheel?.remaining && !painted) {
+                    gestureUntil = 0;
+                    wheel.ended = true;
+                    if (event?.type === 'scrollend') return;
+                    // 主线程忙过整个计时窗口时，队列里可能还有旧帧。给合成
+                    // 线程一次新的绘制机会，不按计时器或积压的帧补滚。
+                    const resumed = now();
+                    if (wheelFrame == null) wheelFrame = requestAnimationFrame(function settle(stamp) {
+                        if (stamp <= resumed && !document.hidden) {
+                            wheelFrame = requestAnimationFrame(settle);
+                            return;
+                        }
+                        wheelFrame = null;
+                        finishMovement(null, true);
+                    });
+                    return;
+                }
             }
         }
         cancelWheelFrame();
@@ -869,10 +879,10 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         schedule();
     }
 
-    function endSoon() {
+    function endSoon(delay = MOVE_MS) {
         cancelWheelFrame();
         clearTimeout(idle);
-        idle = setTimeout(finishMovement, MOVE_MS);
+        idle = setTimeout(finishMovement, delay);
     }
 
     function scrolled(event) {
@@ -903,6 +913,11 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         }
         const selecting = navigation.selecting(diff);
         let manualScroll = moving();
+        // 账面滚轮已走完后的平滑尾巴窗口内，如检测到外部脚本直接写 scrollTop，仍视为非用户跳转。
+        if (manualScroll && wheel && !wheel.remaining && scriptWriteFrame != null && settings.steady) {
+            releaseWheel();
+            manualScroll = false;
+        }
         if (!manualScroll && !selecting && navigation.startsJump(lastTop, top)) {
             // 继续酒馆已经启动的动画，只在抵达时记位。
             wheel = null;
@@ -917,9 +932,15 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
                     top = reflowStep(reflow.step, c);
                     consumeWheel(reflow.step);
                 } else {
-                    // 上翻刚离开底部一像素时也算上翻。只纠正向下抢到底的跳转。
-                    if (diff > 0 && settings.steady && diff > wheel.remaining + 3 && now() < wheel.until && atEnd()) {
-                        chat.scrollTop = lastTop + (wheel.pixels ? wheel.remaining : 0);
+                    // 上翻刚离开底部一像素时也算上翻。只纠正向下抢到底的跳转，不误伤平滑尾帧自然滚到底。
+                    const jumpLimit = wheel.remaining ? wheel.remaining + 3 : 48;
+                    if (diff > 0 && settings.steady && diff > jumpLimit && now() < wheel.until && atEnd()) {
+                        internalWrite = true;
+                        try {
+                            chat.scrollTop = lastTop + (wheel.pixels ? wheel.remaining : 0);
+                        } finally {
+                            internalWrite = false;
+                        }
                         appliedTop = top = chat.scrollTop;
                     }
                     consumeWheel(top - lastTop);
@@ -927,8 +948,12 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
             }
             lastTop = top;
             if (!smooth) rememberMovement(null, c);
-            if (wheel && !wheel.remaining && (wheel.ended || wheel.pixels)) releaseWheel();
-            else {
+            if (wheel && !wheel.remaining && wheel.ended) releaseWheel();
+            else if (wheel && !wheel.remaining) {
+                // 不在 scrollend 之前抢先清零手势窗口，为平滑滚动尾帧与连续滚轮的合成线程预滚留出短收尾窗。
+                gestureUntil = now() + WHEEL_TAIL_MS;
+                endSoon(WHEEL_TAIL_MS);
+            } else {
                 if (!wheel?.ended) gestureUntil = now() + MOVE_MS;
                 endSoon();
             }
@@ -1074,7 +1099,12 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
 
     chat.classList.toggle('st-cr-steady', settings.steady);
     observeLayout();
-    guardBottom(chat, signal, () => settings.steady && spot && now() > shortcutUntil && active(), navigation.written);
+    guardBottom(chat, signal, () => settings.steady && spot && now() > shortcutUntil && active(), () => {
+        navigation.written();
+        if (internalWrite) return;
+        if (scriptWriteFrame != null) cancelAnimationFrame(scriptWriteFrame);
+        scriptWriteFrame = requestAnimationFrame(() => { scriptWriteFrame = null; });
+    });
     // 表格没有按时回来时，临时栏消失也会改变末页高度。
     quiet.onTableExpire?.(() => restore(true));
     // 连续重载时，前一次请求的延迟滚动可能落在临时画面上。只采纳有手势的位移。
@@ -1097,7 +1127,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         // 相对位移不会被重载或尾部空间回收改变。换向时立即丢弃原方向的余量。
         const prior = wheel?.remaining * delta > 0 ? wheel.remaining : 0;
         const pixels = !event.deltaMode && (!prior || wheel.pixels);
-        wheel = { remaining: prior + delta, pixels, end: chat.scrollHeight - chat.clientHeight, until: now() + 115 };
+        wheel = { remaining: prior + delta, pixels, end: chat.scrollHeight - chat.clientHeight, until: now() + 115, at: now() };
         endSoon();
     }, true);
     listen(chat, 'touchstart', event => {
