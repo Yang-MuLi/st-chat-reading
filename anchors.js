@@ -487,9 +487,133 @@ function rowsOf(block) {
     if (block.tagName === 'UL' || block.tagName === 'OL') return block.children;
 }
 
+const TEXT_BLOCK_TAGS = new Set(['P', 'DIV', 'ARTICLE', 'SECTION', 'BLOCKQUOTE', 'LI']);
+// 仅在当前页面内存中保留阅读行附近的短文本特征，绝不写入本地或云端同步记录。
+// 宏展开、正则替换或段落拆并改变字符序号时，借前后文重新找回读者正在看的那一句。
+const lineContexts = new WeakMap();
+
+function sliceNearbyText(block, part, index) {
+    let before = part.data.slice(Math.max(0, index - 32), index);
+    let after = part.data.slice(index, index + 48);
+    if (before.length < 32 || after.length < 48) {
+        const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+        walker.currentNode = part;
+        if (before.length < 32) {
+            for (let steps = 0; steps < 6 && before.length < 32; steps++) {
+                const prev = walker.previousNode();
+                if (!prev) break;
+                const need = 32 - before.length;
+                before = prev.data.slice(Math.max(0, prev.data.length - need)) + before;
+            }
+            walker.currentNode = part;
+        }
+        if (after.length < 48) {
+            for (let steps = 0; steps < 6 && after.length < 48; steps++) {
+                const next = walker.nextNode();
+                if (!next) break;
+                after += next.data.slice(0, 48 - after.length);
+            }
+        }
+    }
+    return { before, after };
+}
+
+function edgeText(block) {
+    if (!block || block.tagName === 'TABLE') return null;
+    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    let head = '';
+    for (let steps = 0; steps < 6 && head.length < 48; steps++) {
+        const next = walker.nextNode();
+        if (!next) break;
+        head += next.data.slice(0, 48 - head.length);
+    }
+    let tail = '';
+    let node = block.lastChild;
+    while (node && node.nodeType !== Node.TEXT_NODE) node = node.lastChild;
+    if (node?.nodeType === Node.TEXT_NODE) {
+        tail = node.data.slice(-48);
+        if (tail.length < 48) {
+            const back = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+            back.currentNode = node;
+            for (let steps = 0; steps < 6 && tail.length < 48; steps++) {
+                const prev = back.previousNode();
+                if (!prev) break;
+                const need = 48 - tail.length;
+                tail = prev.data.slice(Math.max(0, prev.data.length - need)) + tail;
+            }
+        }
+    }
+    head = head.trim();
+    tail = tail.trim();
+    return head || tail ? { head, tail } : null;
+}
+
+function scoreContextMatch(text, pos, before, after) {
+    let left = 0;
+    while (left < before.length && pos - 1 - left >= 0 && text[pos - 1 - left] === before[before.length - 1 - left]) left++;
+    let right = 0;
+    while (right < after.length && pos + right < text.length && text[pos + right] === after[right]) right++;
+    return left + right;
+}
+
+function matchContextInText(text, ctx, oldOffset = 0) {
+    if (!text || !ctx) return null;
+    const before = ctx.before ?? '';
+    const after = ctx.after ?? '';
+    if (!before && !after) return null;
+    const probes = [];
+    if (before.length >= 4 && after.length >= 6) {
+        const pre = before.slice(-8);
+        probes.push({ needle: pre + after.slice(0, 16), shift: pre.length });
+    }
+    if (after.length >= 6) {
+        probes.push({ needle: after.slice(0, 24), shift: 0 });
+        if (after.length > 14) probes.push({ needle: after.slice(0, 12), shift: 0 });
+        if (after.length >= 18) probes.push({ needle: after.slice(6, 24), shift: -6 });
+    }
+    if (before.length >= 6) {
+        const tail24 = before.slice(-24);
+        probes.push({ needle: tail24, shift: tail24.length });
+        if (before.length > 14) {
+            const tail12 = before.slice(-12);
+            probes.push({ needle: tail12, shift: tail12.length });
+        }
+    }
+    const candidates = new Set();
+    for (const { needle, shift } of probes) {
+        if (!needle || !needle.trim()) continue;
+        let from = 0, hits = 0;
+        while (hits < 32) {
+            const at = text.indexOf(needle, from);
+            if (at < 0) break;
+            const pos = at + shift;
+            if (pos >= 0 && pos < text.length) candidates.add(pos);
+            from = at + Math.max(1, needle.length >> 1);
+            hits++;
+        }
+        if (candidates.size) break;
+    }
+    if (!candidates.size) return null;
+    const minScore = Math.min(10, Math.max(6, Math.floor((before.length + after.length) * 0.35)));
+    let bestPos = null, bestScore = minScore - 1, bestDist = Infinity;
+    for (const pos of candidates) {
+        const score = scoreContextMatch(text, pos, before, after);
+        if (score < minScore) continue;
+        const dist = Math.abs(pos - oldOffset);
+        if (score > bestScore || (score === bestScore && dist < bestDist)) {
+            bestPos = pos;
+            bestScore = score;
+            bestDist = dist;
+        }
+    }
+    return bestPos == null ? null : { offset: bestPos, score: bestScore };
+}
+
 // 保留旧版可读的全文 offset。另记所在行的数字摘要和行内偏移，表格或列表前插行时才用。
-export function linePosition(block, part, index, line) {
-    const result = { offset: offsetIn(block, part, index), line };
+export function linePosition(block, part, index, line, target = null) {
+    const result = target ?? {};
+    result.offset = offsetIn(block, part, index);
+    result.line = line;
     const rows = rowsOf(block);
     if (rows?.length > 1) {
         const row = part.parentElement.closest(block.tagName === 'TABLE' ? 'tr' : 'li');
@@ -505,6 +629,11 @@ export function linePosition(block, part, index, line) {
             result.rowHint = last.hint;
             result.rowOffset = last.start + index;
         }
+    }
+    const nearby = sliceNearbyText(block, part, index);
+    if (nearby.before.trim() || nearby.after.trim()) {
+        const existing = lineContexts.get(result);
+        lineContexts.set(result, existing ? { ...existing, ...nearby } : nearby);
     }
     return result;
 }
@@ -529,13 +658,18 @@ function lineAnchor(block, top, rect) {
 export function lineDelta(node, block, top) {
     if (!Number.isInteger(block.offset) || !Number.isFinite(block.line)) return null;
     let offset = block.offset;
+    const changed = block.hint != null && blockHint(node) !== block.hint;
     const rows = rowsOf(node);
-    if (rows?.length && block.rowHint != null && Number.isInteger(block.rowOffset) && blockHint(node) !== block.hint) {
+    if (rows?.length && block.rowHint != null && Number.isInteger(block.rowOffset) && changed) {
         const row = uniqueRow(node, rows, block.rowHint);
         if (row) {
             node = row;
             offset = block.rowOffset;
         }
+    } else if (changed) {
+        const ctx = lineContexts.get(block);
+        const matched = ctx && matchContextInText(node.textContent ?? '', ctx, offset);
+        if (matched) offset = matched.offset;
     }
     const found = partAt(node, offset);
     if (!found) return null;
@@ -629,9 +763,57 @@ export function resolveBlock(blocks, block) {
         }
         if (candidate) best = candidate;
     }
+    // 普通正文段发生增删、拆分、合并或微改标点时，按内存前后文特征重新定位原句所在块。
+    if (score < 0 && best === original) {
+        const ctx = lineContexts.get(block);
+        if (ctx) {
+            const searchLimit = Math.min(48, limit);
+            const start = Math.max(0, block.index - searchLimit);
+            const end = Math.min(blocks.length - 1, block.index + searchLimit);
+            const allowCrossTag = TEXT_BLOCK_TAGS.has(block.tag);
+            let bestNode = null, bestRank = 0, bestDist = Infinity;
+            for (let i = start; i <= end; i++) {
+                const node = blocks[i];
+                const sameTag = node.tagName === block.tag;
+                if (!sameTag && !(allowCrossTag && TEXT_BLOCK_TAGS.has(node.tagName))) continue;
+                const text = node.textContent ?? '';
+                if (!text.trim()) continue;
+                let rank = 0;
+                const hit = matchContextInText(text, ctx, block.offset ?? 0);
+                if (hit) {
+                    rank = hit.score * 4;
+                } else {
+                    const head = ctx.head?.length >= 10 ? ctx.head.slice(0, 24) : '';
+                    const tail = ctx.tail?.length >= 10 ? ctx.tail.slice(-24) : '';
+                    if (head && text.includes(head)) rank += head.length * 2;
+                    if (tail && text.includes(tail)) rank += tail.length * 2;
+                }
+                if (!rank) continue;
+                if (sameTag) rank += 8;
+                if (block.prev != null && blocks[i - 1] && blockHint(blocks[i - 1]) === block.prev) rank += 16;
+                if (block.next != null && blocks[i + 1] && blockHint(blocks[i + 1]) === block.next) rank += 16;
+                const dist = Math.abs(i - block.index);
+                if (rank > bestRank || (rank === bestRank && dist < bestDist)) {
+                    bestNode = node;
+                    bestRank = rank;
+                    bestDist = dist;
+                }
+            }
+            if (bestNode) best = bestNode;
+        }
+    }
     // 旧序号可能早已偏离表格。后续布局校正直接复用实际目标的摘要和行。
     if (best !== original) measure(best);
     return best;
+}
+
+export function attachBlockContext(block, node) {
+    if (!block || !node) return block;
+    const edge = edgeText(node);
+    if (!edge) return block;
+    const existing = lineContexts.get(block);
+    lineContexts.set(block, existing ? { ...edge, ...existing } : edge);
+    return block;
 }
 
 export function capture(chat) {
@@ -648,7 +830,12 @@ export function capture(chat) {
             const y = rect.top - top;
             // 停在段间留白也要记住下一段。首段前的头像和消息头仍跟随整条消息。
             if (y <= 20 || (index > 0 && y < chat.clientHeight)) {
-                spot.block = { index, tag: node.tagName, y, ...blockKey(blocks, index), ...lineAnchor(node, top, rect) };
+                const anchored = lineAnchor(node, top, rect);
+                const block = { index, tag: node.tagName, y, ...blockKey(blocks, index), ...anchored };
+                const ctx = anchored && lineContexts.get(anchored);
+                if (ctx) lineContexts.set(block, ctx);
+                attachBlockContext(block, node);
+                spot.block = block;
             }
         }
     }
@@ -690,7 +877,9 @@ export function createTail(chat) {
 
     function fit(wanted, end, block, mark, line) {
         if (!size && wanted <= end + 1) return end;
-        if (wanted <= 1 || !block || (mark.hint !== blockHint(block) && !(line != null && mark.rowHint != null))
+        const contentKept = mark.hint === blockHint(block)
+            || (line != null && (mark.rowHint != null || lineContexts.has(mark)));
+        if (wanted <= 1 || !block || !contentKept
             || (line == null && block.getBoundingClientRect().height + mark.y <= 0)) {
             set(0);
             return Math.max(0, chat.scrollHeight - chat.clientHeight);
@@ -729,7 +918,9 @@ function destination(chat, spot, tail, step = 0, known) {
             return null;
         }
         const block = spot.block && resolveBlock(message.querySelector('.mes_text')?.children, spot.block);
-        const useBlock = block && block.tagName === spot.block.tag && block.getClientRects().length;
+        const compatibleTag = block && (block.tagName === spot.block.tag
+            || (TEXT_BLOCK_TAGS.has(block.tagName) && TEXT_BLOCK_TAGS.has(spot.block.tag)));
+        const useBlock = compatibleTag && block.getClientRects().length;
         const node = useBlock ? block : message;
         let offset = useBlock ? spot.block.y : spot.y;
         if (useBlock && spot.block.hint != null && offset > 0 && block.previousElementSibling) {

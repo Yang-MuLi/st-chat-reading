@@ -1,4 +1,4 @@
-import { blockKey, conversation, crossing, identify, latest, lineDelta, linePosition, matchSpot, messageAt, resolveBlock, visibleLine } from './anchors.js';
+import { attachBlockContext, blockKey, conversation, crossing, identify, latest, lineDelta, linePosition, matchSpot, messageAt, resolveBlock, visibleLine } from './anchors.js';
 
 const MAX_WAIT = 6000;
 const FRAME_WAIT = 5000;
@@ -21,7 +21,16 @@ const FRAME_TAGS = /^(?:div|span|p|br|hr|a|i|b|em|strong|u|s|small|q|sub|sup|cod
 const DISPLAY_ATTRS = /^(?:class|id|hidden|open|dir|lang|start|colspan|rowspan|is_user|is_system|ch_name|bookmark_link|data-has-content|data-state|data-media-display|data-reasoning-state)$/;
 const FRAME_ATTRS = /^(?:class|id|role|hidden|open|dir|lang|start|colspan|rowspan|type|checked|disabled|aria-checked|aria-expanded|aria-pressed|aria-hidden|aria-label|data-[a-z0-9_-]+)$/i;
 const FRAME_DATA_ATTR = /^data-(?!stcr-|th-)[a-z0-9_-]+$/i;
-const DISPLAY_STYLES = ['display', 'visibility', 'opacity', 'color', 'width', 'height', 'maxWidth', 'maxHeight'];
+// 仅保留不影响安全边界的纯显示与排版内联样式，避免静默画面剥离行距/字距/段距造成间距跳变。
+const DISPLAY_STYLES = [
+    'display', 'visibility', 'opacity', 'color', 'width', 'height', 'maxWidth', 'maxHeight', 'minWidth', 'minHeight',
+    'fontSize', 'fontWeight', 'fontStyle', 'lineHeight', 'letterSpacing', 'wordSpacing',
+    'textAlign', 'textIndent', 'whiteSpace', 'overflowWrap', 'wordBreak',
+    'margin', 'marginTop', 'marginRight', 'marginBottom', 'marginLeft',
+    'padding', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+    'borderWidth', 'borderTopWidth', 'borderBottomWidth', 'boxSizing',
+    'gap', 'rowGap', 'columnGap', 'flexDirection', 'alignItems', 'justifyContent',
+];
 
 const hasUnsafeCss = css => UNSAFE_CSS.test(css) || (/url\s*\(/i.test(css) && /url\s*\(/i.test(css.replace(SAFE_DATA_URL, '')));
 const rewriteCss = css => css
@@ -131,6 +140,8 @@ function viewStyles() {
     }
     // 兜底酒馆助手等外部扩展用 Tailwind hidden! 类隐藏的原始代码块，避免静默画面露出源码。
     rules.push('.hidden\\! { display: none !important; }');
+    // 防止安卓浏览器 Font Boosting 在静默影子层与真实正文之间算出不同的文字缩放比例。
+    rules.push(':where(#st-cr-quiet-list, .mes_text) { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }');
     rules.push('* { animation: none !important; transition: none !important; pointer-events: none !important; }');
     sheet.replaceSync(rules.join('\n'));
     return sheet;
@@ -1012,7 +1023,8 @@ function makeView(chat, rows, { sheet, spot, selection, barStyle, progress, medi
             }
             if (source.hasAttribute('style')) {
                 for (const property of DISPLAY_STYLES) {
-                    if (source.style[property]) element.style[property] = source.style[property];
+                    const val = source.style[property];
+                    if (val && !hasUnsafeCss(val)) element.style[property] = val;
                 }
             }
             if (barStyle && source.classList.contains('table-preview-bar')) Object.assign(element.style, barStyle);
@@ -1274,8 +1286,9 @@ function makeView(chat, rows, { sheet, spot, selection, barStyle, progress, medi
             const blocks = prior.parentElement.children;
             const index = Array.prototype.indexOf.call(blocks, prior);
             target.block = { index, tag: prior.tagName, y: node.getBoundingClientRect().top - top, ...blockKey(blocks, index) };
+            attachBlockContext(target.block, node);
             if (line.block && prior.textContent === node.textContent) {
-                Object.assign(target.block, linePosition(node, line.node.startContainer, line.node.startOffset, line.y));
+                linePosition(node, line.node.startContainer, line.node.startOffset, line.y, target.block);
             }
         }
         const matched = matchRow(originals.get(line.row), target);

@@ -2,6 +2,8 @@
 #chat.st-cr-steady {
     overflow-anchor: none;
     scroll-behavior: auto;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
 }
 
 /* 空间留在全部消息之后，旧画面的影子列表不会再补第二次。 */

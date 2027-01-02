@@ -99,7 +99,21 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         lastTop = chat.scrollTop;
         rememberMovement();
         onUpdate();
-    }, () => settings.steady && spot && !moving() && live());
+    }, () => settings.steady && spot && !moving() && live(), kind => {
+        // 同源卡片内发生真实滚轮或触屏滚动时，给外层链式滚动放行手势窗口，
+        // 避免卡片滑出屏幕后被误拦导致连续拽回（滚动拖拽）。
+        if (kind === 'wheel') {
+            wheel = null;
+            intent(null, lastTop);
+            gestureUntil = now() + 450;
+            endSoon();
+        } else if (kind === 'touch') {
+            wheel = null;
+            intent();
+            gestureUntil = now() + MOVE_MS;
+            endSoon();
+        }
+    });
     let sizes, avatarHeight, layoutPending = false;
     const observed = new Set();
     // 后台不跟着每个流式片段或图片重算正文。保留一次待核对标记。
@@ -299,11 +313,14 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }
 
     function onTouchEnd(event) {
-        if (event.type === 'touchcancel') cancelPendingInput();
         const scrolling = touching;
         releaseTouch();
-        if (!scrolling) return;
-        if (event.type === 'touchcancel') return finishMovement();
+        if (!scrolling) {
+            if (event.type === 'touchcancel') cancelPendingInput();
+            return;
+        }
+        // 安卓浏览器在原生滚动接管已开始的纵向滑动时常派发 touchcancel 而非 touchend。
+        // 保留惯性窗口，避免把紧随其后的原生滚动误判并拽回原位。
         gestureUntil = now() + MOVE_MS;
         endSoon();
     }

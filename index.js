@@ -65,10 +65,34 @@ export async function activate() {
         else if (args[0] === 'silent' || args[0] === 'reset') quiet.refresh?.();
     };
     const generation = trackGeneration(reader, settings);
-    // 核心的作者注释在扩展之后初始化，会给群聊补齐五个默认字段。
-    // 等核心注册完再排到队尾，避免把这一步误判为本机尚未保存的修改。
-    const afterChange = () => { if (!signal.aborted && !deferredOpen) reader.loaded(); };
+    // 核心的作者注释及其他扩展（如记忆表格宏替换）在 CHAT_CHANGED 队列中排在后面。
+    // 静默重载时等到队尾再撤去过渡画面，避免抢跑在宏展开和卡片挂载之前造成大幅闪跳。
     let deferredOpen = false;
+    let pendingQuietOpen = null;
+    const finishQuietOpen = () => {
+        const open = pendingQuietOpen;
+        pendingQuietOpen = null;
+        if (!open || signal.aborted) return;
+        const complete = () => {
+            const delayed = deferredOpen;
+            deferredOpen = false;
+            if (signal.aborted) return;
+            const restored = quiet.opened();
+            swipes();
+            open(restored, quiet.delta(), true);
+            if (delayed) reader.loaded();
+        };
+        deferredOpen = Boolean(quiet.waitFrames?.(complete));
+        if (!deferredOpen) {
+            complete();
+            reader.loaded();
+        }
+    };
+    const afterChange = () => {
+        if (signal.aborted) return;
+        if (pendingQuietOpen) return finishQuietOpen();
+        if (!deferredOpen) reader.loaded();
+    };
     const listeners = [
         [events.APP_INITIALIZED, () => {
             eventSource.makeLast(events.CHAT_CHANGED, afterChange);
@@ -76,6 +100,7 @@ export async function activate() {
         }],
         [events.CHAT_CHANGED, async () => {
             deferredOpen = false;
+            pendingQuietOpen = null;
             generation.cancel();
             const pending = reader.prepareHistory();
             if (pending && !await pending) return;
@@ -83,17 +108,13 @@ export async function activate() {
             // 主动打开同名聊天没有持有重载锁，电脑仍照常聚焦。
             background = Boolean(quiet.reloading?.());
             const open = reader.prepareOpen?.() ?? reader.opened;
-            const complete = () => {
-                const delayed = deferredOpen;
-                deferredOpen = false;
-                if (signal.aborted) return;
-                const restored = quiet.opened();
-                swipes();
-                open(restored, quiet.delta(), true);
-                if (delayed) reader.loaded();
-            };
-            deferredOpen = Boolean(quiet.waitFrames?.(complete));
-            if (!deferredOpen) complete();
+            if (quiet.active()) {
+                pendingQuietOpen = open;
+                return;
+            }
+            const restored = quiet.opened();
+            swipes();
+            open(restored, quiet.delta(), true);
         }, true],
         [events.CHAT_LOADED, guardComposer(settings, signal, () => background), true],
         [events.CHAT_RENAMED, reader.renamed],
@@ -113,6 +134,7 @@ export async function activate() {
 
     signal.addEventListener('abort', () => {
         deferredOpen = false;
+        pendingQuietOpen = null;
         generation.cancel();
         releaseMeasurements();
         eventSource.removeListener(events.CHAT_CHANGED, afterChange);
@@ -122,6 +144,8 @@ export async function activate() {
         if (first) eventSource.makeFirst(type, callback);
         else eventSource.on(type, callback);
     }
+    // 动态启用扩展时 APP_INITIALIZED 已触发过，先挂在队尾确保静默交接一定收尾。
+    eventSource.makeLast(events.CHAT_CHANGED, afterChange);
     if (chat.querySelector(':scope > .last_mes')) {
         reader.opened();
         reader.loaded();

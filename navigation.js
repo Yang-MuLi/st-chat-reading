@@ -6,7 +6,7 @@
  * @param {Function} acceptFocus 立即接纳键盘聚焦造成的聊天区滚动
  * @param {Function} hold 当前是否应该把正文留在原处
  */
-export function observeNavigation(chat, signal, acceptFocus, hold) {
+export function observeNavigation(chat, signal, acceptFocus, hold, onFrameGesture = null) {
     let goals, press, key;
     const listen = (node, type, handler) => node.addEventListener(type, handler, { capture: true, passive: true, signal });
 
@@ -53,13 +53,62 @@ export function observeNavigation(chat, signal, acceptFocus, hold) {
         if (chat.scrollTop !== action.top) acceptFocus();
     });
 
-    // 状态栏的内页滑到边缘后，浏览器可以继续滚父聊天。隔离的内页既不向
-    // 父页派发 wheel，也不一定更新 :hover。只核对外框，不访问内页的内容。
+    // 状态栏的内页滑到边缘后，浏览器可以继续滚父聊天。同源内页直接被动监听
+    // 真实滚轮和触屏手势，彻底消除移出视口后的拖拽锁死和布局误判；跨域内页
+    // 仅在总高未变、且近期确实接触过卡片时才走外框兜底。
     const frames = chat.getElementsByTagName?.('iframe');
     let height = 0, viewport = 0, writeFrame, observed, observer;
     let smoothUntil = 0;
     let carry;
+    let hoveredFrame = null, hoverNonFrame = false;
     const methods = new Map();
+    const attachedFrames = new Map();
+
+    function detachFrame(frame) {
+        const entry = attachedFrames.get(frame);
+        if (!entry) return;
+        entry.controller.abort();
+        attachedFrames.delete(frame);
+    }
+
+    function attachFrame(frame) {
+        if (!frame || !onFrameGesture || !chat.contains(frame)) return;
+        let win, doc;
+        try {
+            win = frame.contentWindow;
+            doc = frame.contentDocument;
+            if (!win || !doc) return;
+        } catch {
+            return;
+        }
+        const existing = attachedFrames.get(frame);
+        if (existing?.win === win && existing.doc === doc) return;
+        if (existing) detachFrame(frame);
+        const controller = new AbortController();
+        const opts = { capture: true, passive: true, signal: controller.signal };
+        try {
+            win.addEventListener('wheel', event => {
+                if (event.isTrusted && event.deltaY && !event.ctrlKey) onFrameGesture('wheel', event);
+            }, opts);
+            win.addEventListener('touchstart', event => {
+                if (event.isTrusted && event.touches.length === 1) onFrameGesture('touch', event);
+            }, opts);
+            win.addEventListener('touchmove', event => {
+                if (event.isTrusted && event.touches.length === 1) onFrameGesture('touch', event);
+            }, opts);
+            attachedFrames.set(frame, { win, doc, controller });
+        } catch {
+            controller.abort();
+        }
+    }
+
+    function syncAttachedFrames() {
+        for (const frame of attachedFrames.keys()) {
+            if (!chat.contains(frame)) detachFrame(frame);
+        }
+        if (!frames?.length) return;
+        for (const frame of frames) attachFrame(frame);
+    }
 
     function written(name, options) {
         if (!height) return;
@@ -90,8 +139,11 @@ export function observeNavigation(chat, signal, acceptFocus, hold) {
         writeFrame = null;
         height = viewport = smoothUntil = 0;
         carry = null;
+        hoveredFrame = null;
+        hoverNonFrame = false;
         observer?.disconnect();
         observed = null;
+        for (const frame of [...attachedFrames.keys()]) detachFrame(frame);
         for (const [name, method] of methods) if (chat[name] === method) delete chat[name];
         methods.clear();
     }
@@ -99,7 +151,7 @@ export function observeNavigation(chat, signal, acceptFocus, hold) {
     function layout() {
         const frame = frames?.[0];
         if (!frame) {
-            if (observed) releaseFrames();
+            if (observed || attachedFrames.size) releaseFrames();
             return;
         }
         // 占位块和状态栏可能等高，替换时整层消息没有尺寸变化。用 load
@@ -110,6 +162,7 @@ export function observeNavigation(chat, signal, acceptFocus, hold) {
             observer.observe(frame);
             observed = frame;
         }
+        syncAttachedFrames();
         height = chat.scrollHeight;
         viewport = chat.clientHeight;
         // 脚本滚动也会派发可信的 scroll。仅在有嵌入页时标记当前聊天的
@@ -131,9 +184,9 @@ export function observeNavigation(chat, signal, acceptFocus, hold) {
         const time = performance.now();
         if (!height || writeFrame != null || time < smoothUntil || !frames[0] || Math.abs(delta) > viewport
             || chat.clientHeight !== viewport || !document.hasFocus()) return false;
-        // 状态卡可能在同一帧伸缩。高度变化本身不能否定上翻，压到新底部的情况除外。
-        if (chat.scrollHeight !== height && (delta > 0 || chat.scrollHeight - viewport - chat.scrollTop <= 1)) return false;
-        // 小卡片刚被滚出视口时，同一段滚动仍可能由原内页交给外层。
+        // 总高变化说明刚刚发生布局伸缩（如卡片加载或宏展开），绝不能误认成用户划卡片。
+        if (chat.scrollHeight !== height) return false;
+        // 跨域小卡片刚被滚出视口时，同一段平滑滚动仍可能由原内页交给外层。
         // 只接续紧挨着的同向位移，脚本定位或外层收到新的滚轮就撤销。
         const previous = carry;
         carry = null;
@@ -142,29 +195,45 @@ export function observeNavigation(chat, signal, acceptFocus, hold) {
                 const count = Math.round(previous.delta / delta);
                 return count >= 1 && Math.abs(previous.delta - count * delta) <= 1;
             }
-            previous.until = time + 100;
+            previous.until = time + 180;
             carry = previous;
             return true;
         }
+        // 明确悬停在正文而非内嵌页上时，不把突发滚动归因给无关的卡片。
+        if (hoverNonFrame && !hoveredFrame) return false;
         // 用滚动前的位置检查可见性，滚轮可能刚好把小卡片移出屏幕。
         const box = chat.getBoundingClientRect();
         const top = box.top + chat.clientTop - delta;
         for (const frame of frames) {
+            // 同源内页已直接监听真实 wheel / touch，不靠可见性盲猜，避免把非用户滚动覆写进进度。
+            if (attachedFrames.has(frame)) continue;
             const rect = frame.getBoundingClientRect();
             if (!rect.width || !rect.height || rect.bottom <= top || rect.top >= top + viewport
                 || rect.right <= box.left || rect.left >= box.right || !frame.closest('.mes_text')) continue;
             const css = getComputedStyle(frame);
             if (css.pointerEvents !== 'none' && css.visibility === 'visible') {
                 if (rect.bottom <= top + delta || rect.top >= top + delta + viewport) {
-                    carry = { frame, delta, until: time + 100 };
+                    carry = { frame, delta, until: time + 180 };
                 }
                 return true;
             }
         }
         return false;
     }
+    listen(chat, 'pointerover', event => {
+        if (event.pointerType === 'touch') return;
+        const frame = event.target?.tagName === 'IFRAME' ? event.target : null;
+        hoveredFrame = frame;
+        hoverNonFrame = !frame;
+    });
+    listen(chat, 'pointerleave', () => { hoveredFrame = null; hoverNonFrame = false; });
     listen(chat, 'wheel', () => { carry = null; });
-    listen(chat, 'load', event => { if (event.target.tagName === 'IFRAME') layout(); });
+    listen(chat, 'load', event => {
+        if (event.target.tagName === 'IFRAME') {
+            attachFrame(event.target);
+            layout();
+        }
+    });
     listen(chat, 'scrollend', () => {
         smoothUntil = 0;
         if (!carry) return;
