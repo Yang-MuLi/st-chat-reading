@@ -7,6 +7,10 @@ const OPEN_MS = 1600;
 const MOVE_MS = 300;
 const SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' ']);
 const HISTORY_BATCH = 64;
+const HISTORY_MIN_BATCH = 6;
+const HISTORY_BATCH_CHARS = 24000;
+const HISTORY_HEAVY_COST = 3000;
+const HISTORY_HEAVY_RE = /<details\b|```|<iframe\b|<script\b|<style\b|<think/i;
 const ENTRY_MS = 650;
 const HISTORY_LIMIT_MS = 3500;
 const now = () => performance.now();
@@ -385,6 +389,24 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         if (entry) entry.renderUntil = Math.min(entry.limit, now() + ENTRY_MS);
     }
 
+    // 轻量对话保持 64 条满批高速展开；含长文、折叠块或前端卡片的重消息自动拆小批，
+    // 防止单次同步渲染阻塞主线程，同时让用户在展开中途可以立刻滑动打断。
+    function historyBatchSize(list, first, targetId) {
+        const remaining = first - targetId;
+        if (remaining <= HISTORY_MIN_BATCH) return remaining;
+        const cap = Math.min(remaining, HISTORY_BATCH);
+        let count = 0;
+        let cost = 0;
+        for (let id = first - 1; id >= first - cap; id--) {
+            const mes = typeof list?.[id]?.mes === 'string' ? list[id].mes : '';
+            const weight = mes.length + (HISTORY_HEAVY_RE.test(mes) ? HISTORY_HEAVY_COST : 0);
+            if (count >= HISTORY_MIN_BATCH && cost + weight > HISTORY_BATCH_CHARS) break;
+            cost += weight;
+            count++;
+        }
+        return count || HISTORY_MIN_BATCH;
+    }
+
     // 酒馆只渲染末尾一段历史。按需分批展开至真正阅读的消息。
     async function expandHistory(target, current) {
         if (!messageAt(chat, target.id) && chat.querySelector('#show_more_messages')) {
@@ -393,7 +415,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
                 while (current() && !document.hidden && !messageAt(chat, target.id)) {
                     const first = Number(chat.querySelector(':scope > .mes[mesid]')?.getAttribute('mesid'));
                     if (!Number.isInteger(first) || first <= target.id || !showMoreMessages) break;
-                    await showMoreMessages(Math.min(first - target.id, HISTORY_BATCH));
+                    await showMoreMessages(historyBatchSize(context().chat, first, target.id));
                     const next = Number(chat.querySelector(':scope > .mes[mesid]')?.getAttribute('mesid'));
                     if (next >= first) break;
                     if (next > target.id && current()) {
@@ -473,15 +495,15 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
     }
 
     async function resumeFromServer(version = null, returning = false, opening = null) {
-        if (!settings.remember || !settings.sync || !active() || quiet.active() || document.hidden) return;
-        if (returning && (composing || !canResume(context()))) return;
+        if (!settings.remember || !settings.sync || !active() || quiet.active() || document.hidden) return false;
+        if (returning && (composing || !canResume(context()))) return false;
         const ticket = revision;
         const other = !version && lastVersion();
         // 聊天和备选共用本次读取。下一次切回即使紧挨着这次，也要拿到自己的新进度。
         const batch = { opening: !returning && !version };
         const records = await Promise.all([version ? readVersion(version, batch) : sync.read(key, null, batch), readVersion(other, batch)]);
-        if (ticket !== revision || (opening && (opening !== entry || now() > opening.deadline))) return;
-        if (returning && (composing || !canResume(context()))) return;
+        if (ticket !== revision || (opening && (opening !== entry || now() > opening.deadline))) return false;
+        if (returning && (composing || !canResume(context()))) return false;
         if (sync.isFuture(remoteAt)) remoteAt = 0;
         const count = records[0]?.spot.count ?? (records[0]?.spot.id + 1);
         if (returning && settings.silent && records[0]?.time > remoteAt && count > context().chat.length) {
@@ -496,20 +518,22 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
                 } finally {
                     handoff = null;
                 }
+                return true;
             }
-            return;
+            return false;
         }
         const record = chooseRecord(...records);
-        if (ticket !== revision || !record || !active() || !settings.remember || !settings.sync || document.hidden) return;
-        if (moving() || selected(chat) || quiet.active() || !latest(chat)) return;
-        if (record.time <= remoteAt) return;
+        if (ticket !== revision || !record || !active() || !settings.remember || !settings.sync || document.hidden) return false;
+        if (moving() || selected(chat) || quiet.active() || !latest(chat)) return false;
+        if (record.time <= remoteAt) return false;
         const target = matchSpot(record.spot, context().chat);
-        if (!target || (version && (version.id !== target.id || version.key !== versionOf(key, context().chat[target.id]).key))) return;
+        if (!target || (version && (version.id !== target.id || version.key !== versionOf(key, context().chat[target.id]).key))) return false;
         // 较老的本地位置可能还在分批展开历史，不能让它迟到一步覆盖新位置。
         // 老历史要分批取回。等第二批时也可能已经开始阅读、打开编辑器或切去后台。
         await reveal(target, ++revision, record.time, () => (!opening || opening === entry)
             && settings.remember && settings.sync && !document.hidden && !moving() && !selected(chat)
             && !quiet.active() && (!returning || (!composing && canResume(context()))));
+        return true;
     }
 
     function finishEntry(token = entry) {
@@ -522,17 +546,30 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
 
     // 只在新聊天尚未呈现时短暂等待进度。超时后按本机位置读，慢响应留给下次接手。
     // 同一聊天的刷新始终保留旧画面，不走这条路径。
-    async function enter(first, history, returning = false, rename = null) {
+    async function enter(first, history, returning = false, rename = null, deferred = null) {
         const resolve = async token => {
-            if (rename) {
-                const confirmed = await rename.ready;
-                if (rename.ticket !== revision || !active() || document.hidden || (token && token !== entry)) return;
-                if (confirmed) return reveal(rename.spot, rename.ticket, rename.time);
+            try {
+                if (rename) {
+                    const confirmed = await rename.ready;
+                    if (rename.ticket !== revision || !active() || document.hidden || (token && token !== entry)) return;
+                    if (confirmed) {
+                        await reveal(rename.spot, rename.ticket, rename.time);
+                        return;
+                    }
+                }
+                const handled = await resumeFromServer(null, returning, token);
+                // 跨设备同步开启时，只有确认服务端没有更新进度后才展开本机未渲染的历史，
+                // 避免旧缓存抢跑调用 showMoreMessages 击穿 chat_truncation 并挤超时服务端同步。
+                if (!handled && deferred && deferred.ticket === revision && active() && !document.hidden
+                    && !moving() && !selected(chat) && !quiet.active() && (!token || token === entry)) {
+                    await localHistory(deferred.target);
+                }
+            } finally {
+                if (deferred && unloaded === deferred && !deferred.hidden) unloaded = null;
             }
-            return resumeFromServer(null, returning, token);
         };
         if (!first || !settings.silent || !settings.steady || document.hidden
-            || !(history || rename || (settings.remember && settings.sync))) return resolve(null);
+            || !(history || deferred || rename || (settings.remember && settings.sync))) return resolve(null);
         const start = now();
         const token = entry = { deadline: start + ENTRY_MS, limit: start + HISTORY_LIMIT_MS, renderUntil: 0 };
         chat.classList.add('st-cr-entering');
@@ -650,10 +687,12 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         if (incoming) remoteAt = transfer.record.time;
         else if (stored && target) remoteAt = stored.time;
         const deferred = target && !messageAt(chat, target.id);
+        const waitRemote = Boolean(deferred && !same && !reloading && settings.remember && settings.sync && !document.hidden);
         manual = Boolean(target && !deferred && (incoming || manual || stored));
         setSpot(target && !deferred ? target : (settings.open ? startOf(last, settings.gap) : capture(chat)), c.chat);
         openUntil = now() + OPEN_MS;
-        const history = deferred ? localHistory(target) : null;
+        const deferredJob = waitRemote ? (unloaded = { target, ticket: revision, hidden: false }) : null;
+        const history = deferred && !waitRemote ? localHistory(target) : null;
         restore();
         // 短回复无法顶到屏幕上沿。记下面前实际显示的行，后面多出空间也别再挪了。
         if ((!target || deferred) && settings.open && settings.steady && live(c) && atEnd()) setSpot(capture(chat) ?? spot, c.chat);
@@ -680,7 +719,7 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         schedule();
         onUpdate();
         // 刷新同一会话不接管别处的进度。只有首次打开、切换聊天或设备重新成为前台才交接。
-        if (!same && !reloading) void enter(first, history, false, rename && waitForRename(rename));
+        if (!same && !reloading) void enter(first, history, false, rename && waitForRename(rename), deferredJob);
     }
 
     function focusChanged(event) {
@@ -704,7 +743,13 @@ export function createReader(chat, settings, signal, onManual, onUpdate, sync, q
         if (unloaded?.hidden && unloaded.ticket === revision && active() && !quiet.active()) {
             const target = matchSpot(unloaded.target, context().chat);
             unloaded = null;
-            if (target) return void enter(true, localHistory(target), true);
+            if (target) {
+                if (settings.remember && settings.sync && !messageAt(chat, target.id)) {
+                    const deferredJob = unloaded = { target, ticket: revision, hidden: false };
+                    return void enter(true, null, true, null, deferredJob);
+                }
+                return void enter(true, localHistory(target), true);
+            }
         }
         if (now() - openedAt < 250) return;
         const ticket = revision;
